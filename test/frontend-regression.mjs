@@ -12,7 +12,7 @@ const releaseVersion = JSON.parse(fs.readFileSync(path.join(repo, "package.json"
 const ts = createRequire(path.join(repo, "package.json"))("typescript");
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const clone = value => JSON.parse(JSON.stringify(value));
-const provider = { id: "saved-profile", name: "Gemini", kind: "gemini", base_url: "https://example.invalid/v1beta", model: "fixture-model", has_key: true };
+const provider = { id: "saved-profile", name: "Gemini", kind: "gemini", base_url: "https://example.invalid/v1beta", model: "fixture-model", polish_model: "", has_key: true };
 const syntheticConfig = { chatgpt_token: "synthetic-token", oai_client_build_number: "keep-build", oai_client_version: "keep-version", oai_device_id: "keep-device", hotkey: "Cmd+Shift+R", recording_format: "wav", audio_device: "Built-in Microphone", app_rules: [], providers: [] };
 
 function fixture(options = {}, entry = "App") {
@@ -795,6 +795,48 @@ const tests = [
   }],
   ["AI connection test runs only on the explicit test button", async () => {
     const s = fixture({ config: { providers: [provider] } }); await s.drain(); await settings(s, "AI 服務"); assert.equal(s.count("test_provider"), 0); click(s.button("測試連線（發送請求）")); await s.drain(); assert.equal(s.count("test_provider"), 1); assert.equal(s.calls.find(c => c.command === "test_provider").args.provider.api_key, ""); assert.match(s.text(), /模擬測試完成/);
+  }],
+  ["legacy profiles inherit the general model and retain the saved key", async () => {
+    const legacy = { ...provider }; delete legacy.polish_model;
+    const s = fixture({ config: { providers: [legacy], active_provider_id: provider.id } });
+    await s.drain(); await settings(s, "AI 服務");
+    assert.equal(s.byLabel("Gemini 潤飾模型").props.value, "");
+    change(s.byLabel("Gemini 一般模型"), " renamed-general ");
+    await s.drain(); click(s.classNode("modal-save-btn")); await s.drain();
+    const saved = s.calls.find(c => c.command === "set_config").args.config.providers[0];
+    assert.equal(saved.model, "renamed-general"); assert.equal(saved.polish_model, "");
+    assert.equal(saved.id, provider.id); assert.equal(saved.has_key, true); assert.equal(saved.api_key, "");
+    assert.equal(s.count("test_provider"), 0);
+  }],
+  ["polish model persists independently and its test reuses the same profile", async () => {
+    const s = fixture({ config: { providers: [provider], active_provider_id: provider.id } });
+    await s.drain(); await settings(s, "AI 服務");
+    change(s.byLabel("Gemini 潤飾模型"), " gemini-3.5-flash-lite "); await s.drain();
+    click(s.button("測試潤飾模型（發送請求）")); await s.drain();
+    const tested = s.calls.find(c => c.command === "test_provider").args.provider;
+    assert.equal(tested.model, "gemini-3.5-flash-lite"); assert.equal(tested.id, provider.id);
+    assert.equal(tested.base_url, provider.base_url); assert.equal(tested.api_key, "");
+    assert.equal(s.count("set_config"), 0);
+    click(s.button("測試連線（發送請求）")); await s.drain();
+    assert.equal(s.calls.filter(c => c.command === "test_provider").at(-1).args.provider.model, provider.model);
+    click(s.classNode("modal-save-btn")); await s.drain();
+    const saved = s.calls.find(c => c.command === "set_config").args.config.providers[0];
+    assert.equal(saved.model, provider.model); assert.equal(saved.polish_model, "gemini-3.5-flash-lite");
+    assert.equal(saved.id, provider.id); assert.equal(saved.has_key, true);
+    await settings(s, "AI 服務");
+    change(s.byLabel("Gemini 潤飾模型"), "  "); await s.drain();
+    click(s.classNode("modal-save-btn")); await s.drain();
+    assert.equal(s.calls.filter(c => c.command === "set_config").at(-1).args.config.providers[0].polish_model, "");
+  }],
+  ["new Gemini profiles offer Lite polish and switching service clears that preset", async () => {
+    const s = fixture(); await s.drain(); await settings(s, "AI 服務");
+    click(s.byId("add-provider")); await s.drain();
+    assert.equal(s.byLabel("Gemini 一般模型").props.value, "gemini-3.8-flash");
+    assert.equal(s.byLabel("Gemini 潤飾模型").props.value, "gemini-3.5-flash-lite");
+    change(s.nodes().find(n => n.type === "select" && n.props.value === "gemini"), "openai");
+    await s.drain();
+    assert.equal(s.byLabel("OpenAI 潤飾模型").props.value, "");
+    assert.equal(s.count("test_provider"), 0); assert.equal(s.count("set_config"), 0);
   }],
   ["saving failure keeps the settings draft and does not change live config", async () => {
     const s = fixture({ saveFailure: true }); await s.drain(); await settings(s, "AI 服務"); change(s.byId("token-input"), "synthetic-draft"); await s.drain(); click(s.classNode("modal-save-btn")); await s.drain(); assert.equal(s.byId("token-input").props.value, "synthetic-draft"); assert.equal(s.config.chatgpt_token, "synthetic-token"); assert.match(s.text(), /mock save failure/);

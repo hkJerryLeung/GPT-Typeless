@@ -16,6 +16,14 @@ npm run tauri -- build --bundles app --config '{"bundle":{"createUpdaterArtifact
 
 The final command builds a local app bundle without generating signed updater artifacts. It does not install or launch the app. A local build is not automatically Developer ID signed or notarized; macOS may warn about it. Published updates additionally require a suitable Apple signing identity and a Tauri updater signing key matching the configured public key. Those private credentials are not supplied. Keep signing keys outside the project and never commit them. `scripts/release-macos.sh` is for a separately configured release environment.
 
+## Dictation polish
+
+AI polish removes filler and abandoned tangents, groups related ideas, and applies later corrections to the intended message. Long work requests become organized briefs; short messages and personal narratives keep an appropriate form and dialect. Review AI output for omissions or invented details before relying on it.
+
+Each AI profile has a general model and an optional polish model. Both use the same API endpoint and Keychain credential. New Gemini profiles suggest `gemini-3.8-flash` for general tasks and `gemini-3.5-flash-lite` for polish; model availability depends on the provider and account. Existing profiles keep their original model until a polish model is entered. Leave the polish field blank to use the general model. Translation, selected-text editing, and Ask use the general model. The two connection-test buttons send only a fixed test prompt and do not save settings.
+
+Recording, completed-audio transcription, text polish, and insertion still happen in sequence. Faster polish does not remove the transcription wait.
+
 ## Credentials and permissions
 
 1. Open the app's setup or **Settings → AI services**. Speech recognition requires a ChatGPT login access token; an OpenAI API key is a different credential and is not accepted in this field. The setup links to `https://chatgpt.com/api/auth/session` after you sign in. Copy only your own `accessToken` into the app, keep it private like a password, and clear the clipboard afterwards. The token may expire.

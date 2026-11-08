@@ -117,9 +117,12 @@ src-tauri/src/lib.rs
 src-tauri/src/macos_input.rs
 src-tauri/src/main.rs
 src-tauri/src/microphone.rs
+src-tauri/src/recording_shortcut.rs
 src-tauri/src/setup_drag.rs
+src-tauri/src/single_key_shortcut.rs
 src-tauri/src/storage.rs
 src-tauri/src/text_ai.rs
+src-tauri/src/prompts/polish.txt
 src-tauri/src/updater.rs
 test/dictionary-csv.mjs
 test/frontend-regression.mjs

@@ -4,7 +4,7 @@ export interface AudioDevice { name: string; is_default: boolean }
 export interface RecordingStatus { is_recording: boolean; recording_id: string | null }
 export interface ProviderConfig {
   id: string; name: string; kind: "gemini" | "openai" | "anthropic" | "openai-compatible";
-  base_url: string; model: string; api_key: string; has_key: boolean;
+  base_url: string; model: string; polish_model: string; api_key: string; has_key: boolean;
 }
 export interface DictionaryEntry { id: string; term: string; aliases: string[] }
 export interface Snippet { id: string; trigger: string; content: string }
@@ -41,7 +41,7 @@ export const defaultConfig: AppConfig = {
 
 // Spread the native object so fields added by the backend survive every frontend save.
 export function normalizeConfig(config: Partial<AppConfig>): AppConfig {
-  return { ...defaultConfig, ...config, providers: (config.providers ?? []).map(p => ({ ...p, api_key: p.api_key ?? "" })) };
+  return { ...defaultConfig, ...config, providers: (config.providers ?? []).map(p => ({ ...p, polish_model: p.polish_model ?? "", api_key: p.api_key ?? "" })) };
 }
 export function prepareConfig(config: AppConfig): AppConfig {
   return { ...config,
@@ -49,7 +49,7 @@ export function prepareConfig(config: AppConfig): AppConfig {
     web_search_enabled: config.web_search_enabled && config.providers.some(p => p.id === config.active_provider_id && p.kind === "gemini"),
     chatgpt_token: config.chatgpt_token.trim().replace(/^Bearer(?:\s+|$)/i, "").trim(),
     hotkey: config.hotkey.trim(),
-    providers: config.providers.map(p => ({ ...p, name: p.name.trim(), base_url: p.base_url.trim(), model: p.model.trim(), api_key: p.api_key.trim() })),
+    providers: config.providers.map(p => ({ ...p, name: p.name.trim(), base_url: p.base_url.trim(), model: p.model.trim(), polish_model: (p.polish_model ?? "").trim(), api_key: p.api_key.trim() })),
   };
 }
 export function redactProviderKeys(config: AppConfig): AppConfig {

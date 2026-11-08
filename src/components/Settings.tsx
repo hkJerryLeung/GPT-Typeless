@@ -15,11 +15,11 @@ interface Props {
   microphoneMessage: string; microphoneError: boolean;
   updateMessage: string; onCheckUpdate: () => Promise<void>;
 }
-const providerPresets: Record<ProviderConfig["kind"], { name: string; base_url: string; model: string }> = {
-  gemini: { name: "Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.8-flash" },
-  openai: { name: "OpenAI", base_url: "https://api.openai.com/v1", model: "" },
-  anthropic: { name: "Anthropic", base_url: "https://api.anthropic.com/v1", model: "" },
-  "openai-compatible": { name: "OpenAI 相容", base_url: "", model: "" },
+const providerPresets: Record<ProviderConfig["kind"], { name: string; base_url: string; model: string; polish_model: string }> = {
+  gemini: { name: "Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.8-flash", polish_model: "gemini-3.5-flash-lite" },
+  openai: { name: "OpenAI", base_url: "https://api.openai.com/v1", model: "", polish_model: "" },
+  anthropic: { name: "Anthropic", base_url: "https://api.anthropic.com/v1", model: "", polish_model: "" },
+  "openai-compatible": { name: "OpenAI 相容", base_url: "", model: "", polish_model: "" },
 };
 // The native shortcut parser uses physical key codes, not the character produced
 // by the current layout or by Shift/Option. Keep this list within the keys the
@@ -177,10 +177,13 @@ export function SettingsDialog(props: Props) {
               <header><h4>{provider.name || "AI 設定檔"}</h4><button className="icon-button danger" aria-label={`刪除 ${provider.name} 設定檔`} onClick={() => { update("providers", draft.providers.filter(p => p.id !== provider.id)); if (draft.active_provider_id === provider.id) update("active_provider_id", null); }}><Trash2 size={16} /></button></header>
               <div className="form-grid"><label className="field">名稱<input value={provider.name} onChange={e => updateProvider(provider.id, { name: e.target.value })} /></label><label className="field">服務<select value={provider.kind} onChange={e => { const kind = e.target.value as ProviderConfig["kind"]; updateProvider(provider.id, { kind, ...providerPresets[kind] }); }}><option value="gemini">Gemini</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="openai-compatible">OpenAI 相容</option></select></label></div>
               <label className="field">API 網址<input type="url" value={provider.base_url} placeholder="https://…" onChange={e => updateProvider(provider.id, { base_url: e.target.value })} spellCheck={false} /></label>
-              <label className="field">模型<input value={provider.model} placeholder="輸入供應商提供的模型 ID" onChange={e => updateProvider(provider.id, { model: e.target.value })} spellCheck={false} /></label>
+              <label className="field">一般模型<input aria-label={`${provider.name} 一般模型`} value={provider.model} placeholder="輸入供應商提供的模型 ID" onChange={e => updateProvider(provider.id, { model: e.target.value })} spellCheck={false} /></label>
+              <label className="field">潤飾模型（選填）<input aria-label={`${provider.name} 潤飾模型`} value={provider.polish_model ?? ""} placeholder="留空使用一般模型" onChange={e => updateProvider(provider.id, { polish_model: e.target.value })} spellCheck={false} /></label>
+              <p className="hint">潤飾可選用較快的模型，共用此設定檔的 API 網址與金鑰。翻譯、編輯及問 AI 使用一般模型。</p>
               <label className="field">API 金鑰<input type="password" autoComplete="off" spellCheck={false} value={provider.api_key} placeholder={provider.has_key ? "已儲存，留空即可保留" : "輸入 API 金鑰"} onChange={e => updateProvider(provider.id, { api_key: e.target.value })} /></label>
               <div className="profile-actions"><span className="hint">{provider.has_key ? <><Check size={13} />已儲存金鑰</> : "尚未儲存金鑰"}</span>{provider.has_key && <button className="text-button danger" onClick={() => void run(provider.id, async () => { await invoke("clear_provider_key", { id: provider.id }); props.onKeyCleared(provider.id); updateProvider(provider.id, { has_key: false, api_key: "" }); })}>立即移除金鑰</button>}</div>
               <button className="button" disabled={!provider.base_url.trim() || !provider.model.trim() || (!provider.has_key && !provider.api_key.trim())} onClick={() => void run(provider.id, async () => { setTestResult(null); const text = await invoke<string>("test_provider", { provider }); setTestResult({ id: provider.id, text }); })}>{working === provider.id ? "請求中…" : "測試連線（發送請求）"}</button>
+              {!!provider.polish_model?.trim() && <button className="button" disabled={!provider.base_url.trim() || (!provider.has_key && !provider.api_key.trim())} onClick={() => void run(`${provider.id}:polish`, async () => { setTestResult(null); const text = await invoke<string>("test_provider", { provider: { ...provider, model: provider.polish_model.trim() } }); setTestResult({ id: provider.id, text: `潤飾模型：${text}` }); })}>{working === `${provider.id}:polish` ? "請求中…" : "測試潤飾模型（發送請求）"}</button>}
               {testResult?.id === provider.id && <p className="hint" role="status">{testResult.text}</p>}
             </article>)}
             <button className="button" id="add-provider" onClick={() => { const provider: ProviderConfig = { id: crypto.randomUUID(), kind: "gemini", ...providerPresets.gemini, api_key: "", has_key: false }; update("providers", [...draft.providers, provider]); }}><Plus size={15} />新增設定檔</button>
@@ -189,7 +192,7 @@ export function SettingsDialog(props: Props) {
         {tab === "personalization" && <>
           <p className="settings-intro">設定你偏好的寫法，並為不同應用程式指定語氣。以下偏好用於已配置的 AI 文字處理。</p>
           {!aiReady && <p className="dependency-note">請在「AI 服務」選取模型及金鑰，讓個人化偏好套用至潤飾、翻譯與編輯。</p>}
-          <section className="settings-section"><h3><SlidersHorizontal />寫作偏好</h3><SettingRow title="聽寫文字" description="原文仍會套用本機詞庫與完整觸發短語。"><select value={draft.text_mode} onChange={e => update("text_mode", e.target.value as AppConfig["text_mode"])}><option value="raw">辨識原文</option><option value="polish">AI 潤飾</option></select></SettingRow>
+          <section className="settings-section"><h3><SlidersHorizontal />寫作偏好</h3><SettingRow title="聽寫文字" description="AI 潤飾會過濾口頭禪、整理散亂想法與工作要求。原文模式會套用本機詞庫與完整觸發短語。"><select value={draft.text_mode} onChange={e => update("text_mode", e.target.value as AppConfig["text_mode"])}><option value="raw">辨識原文</option><option value="polish">AI 潤飾</option></select></SettingRow>
             <SettingRow title="預設語氣"><select value={draft.tone} onChange={e => update("tone", e.target.value)}>{toneOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}{!toneOptions.some(([value]) => value === draft.tone) && <option value={draft.tone}>{draft.tone}</option>}</select></SettingRow>
             <label className="field">自訂寫作指示<textarea rows={4} value={draft.custom_instructions} placeholder="例如：保留香港廣東話用字；以短段落書寫。" onChange={e => update("custom_instructions", e.target.value)} /></label>
           </section>

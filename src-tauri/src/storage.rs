@@ -167,7 +167,7 @@ impl Storage {
             if !ids.insert(provider.id.clone()) {
                 return Err("供應商識別重複".into());
             }
-            if !provider.model.trim().is_empty() {
+            if !provider.model.trim().is_empty() || !provider.polish_model.trim().is_empty() {
                 crate::text_ai::validate_provider(provider)?;
             }
         }
@@ -462,6 +462,7 @@ mod tests {
             kind: "gemini".into(),
             base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
             model: "fixture-model".into(),
+            polish_model: "fixture-polish-model".into(),
             api_key: "fixture-secret-never-persist".into(),
             has_key: true,
         });
@@ -469,6 +470,9 @@ mod tests {
         assert!(!encoded.contains("fixture-secret"));
         assert!(!encoded.contains("api_key"));
         assert!(!encoded.contains("has_key"));
+        let saved: AppConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(saved.providers[0].model, "fixture-model");
+        assert_eq!(saved.providers[0].polish_model, "fixture-polish-model");
     }
 
     #[test]
