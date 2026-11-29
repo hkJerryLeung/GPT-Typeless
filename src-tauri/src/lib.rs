@@ -1,15 +1,19 @@
 mod api;
+mod api_usage;
 mod audio;
 mod dictation;
 mod fn_shortcut;
 mod macos_input;
 mod microphone;
+mod models;
 mod recording_shortcut;
 mod setup_drag;
 mod single_key_shortcut;
 mod storage;
 mod text_ai;
 mod updater;
+#[cfg(target_os = "macos")]
+mod voice_panel;
 
 use api::TranscribeClient;
 use audio::{AudioDevice, AudioManager, StopRecordingResult};
@@ -244,8 +248,9 @@ async fn transcribe_audio(
     let storage = state.storage.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _processing_guard = processing_guard;
-        let (text, duration) = transcribe_file(audio_path, &storage)?;
-        if storage.load_settings()?.history_enabled {
+        let config = storage.load_settings()?;
+        let (text, duration) = transcribe_file(&audio_path, &config, &storage)?;
+        if config.history_enabled {
             storage.add_history(text.clone(), duration)?;
         }
         Ok(text)
@@ -254,18 +259,21 @@ async fn transcribe_audio(
     .map_err(|e| e.to_string())?
 }
 
-fn transcribe_file(audio_path: String, storage: &Storage) -> Result<(String, u64), String> {
-    let path = std::fs::canonicalize(&audio_path).map_err(|e| e.to_string())?;
+fn transcribe_file(
+    audio_path: &str,
+    config: &AppConfig,
+    storage: &Storage,
+) -> Result<(String, u64), String> {
+    let path = std::fs::canonicalize(audio_path).map_err(|e| e.to_string())?;
     let recordings = std::fs::canonicalize(storage.recordings_dir()).map_err(|e| e.to_string())?;
     if !path.starts_with(recordings) || path.extension().and_then(|s| s.to_str()) != Some("wav") {
         return Err("只可以轉錄 GPT-Typeless 嘅錄音檔案".into());
     }
-    let config = storage.load_config()?;
-    if config.chatgpt_token.is_empty() {
-        return Err("請先喺設定輸入 ChatGPT Token".into());
-    }
     let mut reader = hound::WavReader::open(&path).map_err(|e| format!("錄音檔案無效: {e}"))?;
-    let duration = reader.duration() as u64 / reader.spec().sample_rate as u64;
+    let frames = reader.duration();
+    let sample_rate = reader.spec().sample_rate;
+    let duration = u64::from(frames) / u64::from(sample_rate);
+    let seconds = f64::from(frames) / f64::from(sample_rate);
     let first = reader
         .samples::<i16>()
         .next()
@@ -274,13 +282,43 @@ fn transcribe_file(audio_path: String, storage: &Storage) -> Result<(String, u64
     if first.is_none() {
         return Err("錄音冇收到聲音，請檢查麥克風權限".into());
     }
-    let client = TranscribeClient::from_fields(
-        config.chatgpt_token,
-        config.oai_client_build_number,
-        config.oai_client_version,
-        config.oai_device_id,
-    )?;
-    Ok((client.transcribe(&path)?.text, duration))
+    drop(reader);
+    let text = match config.speech_provider()? {
+        None => {
+            let token = storage.chatgpt_token()?;
+            if token.is_empty() {
+                return Err("請先喺設定輸入 ChatGPT Token".into());
+            }
+            TranscribeClient::from_fields(
+                token,
+                config.oai_client_build_number.clone(),
+                config.oai_client_version.clone(),
+                config.oai_device_id.clone(),
+            )?
+            .transcribe(&path)?
+            .text
+        }
+        Some(provider) => {
+            let key = storage.provider_key(&provider.id)?;
+            let selected_model = provider.speech_model.trim();
+            let model = if selected_model.is_empty() {
+                if provider.kind == "gemini" {
+                    api::GEMINI_TRANSCRIPTION_MODEL
+                } else {
+                    api::OPENAI_TRANSCRIPTION_MODEL
+                }
+            } else {
+                selected_model
+            };
+            let reply = if provider.kind == "gemini" {
+                api::transcribe_gemini(&provider, model, &path, &key)?
+            } else {
+                api::transcribe_openai(model, &path, &key, seconds)?
+            };
+            storage.record_api_response(reply)?
+        }
+    };
+    Ok((text, duration))
 }
 
 #[tauri::command]
@@ -455,7 +493,6 @@ async fn on_main<R: Send + 'static>(
     receiver.await.map_err(|e| e.to_string())
 }
 
-// Surface answers and failures when the main window was hidden for dictation.
 #[tauri::command]
 fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("搵唔到主視窗")?;
@@ -499,8 +536,8 @@ async fn complete_dictation(
     let worker_guard = processing_guard.clone();
     let processed = tauri::async_runtime::spawn_blocking(move || {
         let _worker_guard = worker_guard;
-        let (raw_text, duration) = transcribe_file(audio_path, &storage)?;
         let config = storage.load_settings()?;
+        let (raw_text, duration) = transcribe_file(&audio_path, &config, &storage)?;
         let prepared = dictation::prepare(
             &raw_text,
             &request_mode,
@@ -615,9 +652,7 @@ async fn cancel_recording(app: tauri::AppHandle, state: State<'_, AppState>) -> 
     if let Some(token) = context.and_then(|c| c.token) {
         let _ = on_main(&app, move || macos_input::cancel_target(token)).await;
     }
-    if let Some(window) = app.get_webview_window("voice-bar") {
-        let _ = window.hide();
-    }
+    let _ = update_voice_bar(app, None).await;
     Ok(())
 }
 
@@ -705,15 +740,42 @@ async fn test_provider(
 ) -> Result<String, String> {
     let storage = state.storage.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let key = if provider.api_key.trim().is_empty() {
-            storage.provider_key(&provider.id)?
-        } else {
-            provider.api_key.trim().into()
-        };
-        text_ai::test_connection(&provider, &key).map(|_| "連線測試成功".into())
+        let key = storage.draft_provider_key(&provider)?;
+        storage.record_api_response(text_ai::test_connection(&provider, &key)?)?;
+        Ok("連線測試成功".into())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn load_provider_models(
+    provider: text_ai::ProviderConfig,
+    state: State<'_, AppState>,
+) -> Result<models::ModelCatalog, String> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = storage.draft_provider_key(&provider)?;
+        models::list(&provider, &key)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_model_prices() -> std::collections::BTreeMap<
+    api_usage::Provider,
+    std::collections::BTreeMap<&'static str, api_usage::DisplayPrice>,
+> {
+    api_usage::display_prices()
+}
+
+#[tauri::command]
+async fn get_api_usage(state: State<'_, AppState>) -> Result<api_usage::UsageReport, String> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || storage.usage_report())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -727,15 +789,8 @@ async fn process_text(
     tauri::async_runtime::spawn_blocking(move || {
         let _processing_guard = processing_guard;
         let config = storage.load_settings()?;
-        let id = provider_id
-            .or(config.active_provider_id)
-            .ok_or("請先選擇 AI 供應商")?;
-        let provider = config
-            .providers
-            .iter()
-            .find(|provider| provider.id == id)
-            .ok_or("搵唔到所選供應商")?;
-        text_ai::process(provider, &storage.provider_key(&id)?, &request)
+        let (provider, key) = storage.text_provider(&config, provider_id.as_deref())?;
+        storage.record_api_response(text_ai::process(&provider, &key, &request)?)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -754,7 +809,7 @@ struct VoiceStatus {
 }
 
 #[tauri::command]
-fn set_voice_status(
+async fn set_voice_status(
     status: String,
     mode: Option<String>,
     picker_open: Option<bool>,
@@ -785,38 +840,53 @@ fn set_voice_status(
     };
     app.emit("dictation-status", payload)
         .map_err(|e| e.to_string())?;
-    if let Some(window) = app.get_webview_window("voice-bar") {
-        if !settings.voice_bar_enabled || ["idle", "done", "error"].contains(&status.as_str()) {
-            let _ = window.hide();
+    let size = if settings.voice_bar_enabled
+        && ["starting", "recording", "processing"].contains(&status.as_str())
+    {
+        let width = if translating { 240.0 } else { 196.0 };
+        let height = if expanded {
+            304.0
+        } else if translating {
+            76.0
         } else {
-            // Keep the original 196x44 bar in place while leaving room above it
-            // for the menu. This Tauri NSWindow is not a non-activating NSPanel.
-            let width = if translating { 240.0 } else { 196.0 };
-            let height = if expanded {
-                304.0
-            } else if translating {
-                76.0
-            } else {
-                44.0
-            };
-            let _ = window.set_size(tauri::LogicalSize::new(width, height));
-            if let Some(main) = app.get_webview_window("main") {
-                if let Ok(Some(monitor)) = main.current_monitor() {
-                    let scale = monitor.scale_factor();
-                    let size = monitor.size();
-                    let position = monitor.position();
-                    let x =
-                        (f64::from(position.x) + f64::from(size.width) / 2.0) / scale - width / 2.0;
-                    let y = (f64::from(position.y) + f64::from(size.height)) / scale
-                        - 110.0
-                        - (height - 44.0);
-                    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
-                }
-            }
-            let _ = window.show();
-        }
+            44.0
+        };
+        Some((width, height))
+    } else {
+        None
+    };
+    update_voice_bar(app, size).await
+}
+
+async fn update_voice_bar(app: tauri::AppHandle, size: Option<(f64, f64)>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let handle = app.clone();
+        on_main(&app, move || voice_panel::update(&handle, size)).await?
     }
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Some(window) = app.get_webview_window("voice-bar") else {
+            return Ok(());
+        };
+        let Some((width, height)) = size else {
+            return window.hide().map_err(|error| error.to_string());
+        };
+        let _ = window.set_size(tauri::LogicalSize::new(width, height));
+        if let Some(main) = app.get_webview_window("main") {
+            if let Ok(Some(monitor)) = main.current_monitor() {
+                let scale = monitor.scale_factor();
+                let size = monitor.size();
+                let position = monitor.position();
+                let x = (f64::from(position.x) + f64::from(size.width) / 2.0) / scale - width / 2.0;
+                let y = (f64::from(position.y) + f64::from(size.height)) / scale
+                    - 110.0
+                    - (height - 44.0);
+                let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+            }
+        }
+        window.show().map_err(|error| error.to_string())
+    }
 }
 
 fn update_fn_shortcut(app: &tauri::AppHandle, state: &AppState, enabled: bool) {
@@ -986,22 +1056,12 @@ pub fn run() {
             .visible(false)
             .background_color(tauri::window::Color(0, 0, 0, 0))
             .build();
-            if let Ok(window) = voice_bar {
-                // The menu sits above the rounded HTML pill on a clear surface.
-                if let Ok(pointer) = window.ns_window() {
-                    // SAFETY: setup runs on the main thread, and Tauri owns this
-                    // live NSWindow for the duration of the borrowed reference.
-                    let native = unsafe { &*pointer.cast::<objc2_app_kit::NSWindow>() };
-                    native.setOpaque(false);
-                    native.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
-                    if let Some(view) = native.contentView() {
-                        view.setWantsLayer(true);
-                        if let Some(layer) = view.layer() {
-                            layer.setCornerRadius(0.0);
-                            layer.setMasksToBounds(false);
-                        }
-                    }
-                }
+            #[cfg(target_os = "macos")]
+            if let Err(error) = voice_bar
+                .map_err(|error| error.to_string())
+                .and_then(|window| voice_panel::attach(&window))
+            {
+                eprintln!("無法建立錄音浮窗：{error}");
             }
             let storage = Storage::new(app.path().app_data_dir()?)?;
             let audio_manager = AudioManager::new(storage.recordings_dir())?;
@@ -1098,6 +1158,9 @@ pub fn run() {
             setup_drag::set_setup_drag_region,
             clear_provider_key,
             test_provider,
+            load_provider_models,
+            get_model_prices,
+            get_api_usage,
             process_text,
             update_history_item,
             set_voice_status,

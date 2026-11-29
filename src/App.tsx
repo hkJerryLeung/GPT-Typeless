@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { AudioLines, BookOpen, Check, ChevronRight, Clock3, Copy, CornerDownLeft, FilePenLine, Home, Languages, MessageCircle, Mic, Settings2, ShieldCheck, SlidersHorizontal, Square, TextQuote, X } from "lucide-react";
-import { activeProvider, defaultConfig, formatDuration, languageOptions, normalizeConfig, prepareConfig, redactProviderKeys, type AppConfig, type AudioDevice, type DictationMode, type DictationResult, type FnStatus, type InsertionStatus, type TranscriptionHistory } from "./types";
+import { AudioLines, BookOpen, Check, ChevronRight, Clock3, Copy, CornerDownLeft, FilePenLine, Home, Languages, MessageCircle, Mic, Receipt, Settings2, ShieldCheck, SlidersHorizontal, Square, TextQuote, X } from "lucide-react";
+import { activeProvider, defaultConfig, formatDuration, languageOptions, normalizeConfig, OPENAI_DIRECT_PROVIDER_ID, prepareConfig, redactApiKeys, speechProvider, storeProvider, supportsWebSearch, transcriptionReady, withTranscriptionService, type AppConfig, type AudioDevice, type DictationMode, type DictationResult, type FnStatus, type InsertionStatus, type ModelCatalog, type TranscriptionHistory, type TranscriptionService } from "./types";
 import { useDictation } from "./hooks/useDictation";
 import { useUpdater } from "./hooks/useUpdater";
 import { AnswerText } from "./components/AnswerText";
@@ -9,11 +9,12 @@ import { Keycaps, Toggle } from "./components/NativeControls";
 import { SettingsDialog, type SettingsTab } from "./components/Settings";
 import { SetupWizard, type SetupStep } from "./components/SetupWizard";
 import { HistoryPage } from "./components/HistoryPage";
+import { UsagePage } from "./components/UsagePage";
 import { VocabularyPage } from "./components/VocabularyPage";
 import "./App.css";
 
-type Page = "home" | "history" | "dictionary" | "snippets";
-const navigation = [["home", Home, "首頁"], ["history", Clock3, "歷史記錄"], ["dictionary", BookOpen, "詞庫"], ["snippets", TextQuote, "常用短語"]] as const;
+type Page = "home" | "history" | "dictionary" | "snippets" | "usage";
+const navigation = [["home", Home, "首頁"], ["history", Clock3, "歷史記錄"], ["dictionary", BookOpen, "詞庫"], ["snippets", TextQuote, "常用短語"], ["usage", Receipt, "用量與費用"]] as const;
 const modes = [
   { id: "dictate", icon: Mic, title: "聽寫", description: "把想法說出來，變成文字。" },
   { id: "translate", icon: Languages, title: "翻譯", description: "用你習慣的語言說，轉成另一種語言。" },
@@ -32,6 +33,7 @@ export default function App() {
   const [page, setPage] = useState<Page>("home");
   const [mode, setMode] = useState<DictationMode>("dictate");
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const modelCatalogs = useRef<Record<string, ModelCatalog>>({});
   const [setupOpen, setSetupOpen] = useState(false);
   const [setupStep, setSetupStep] = useState<SetupStep>("token");
   const setupChecked = useRef(false);
@@ -45,8 +47,8 @@ export default function App() {
   const refreshHistory = async () => setHistory(await invoke<TranscriptionHistory[]>("get_transcription_history"));
   const dictation = useDictation({ config, ready, mode, recordingBlocked: settingsTab !== null || setupOpen || saving, fnAvailable: !!fnStatus?.enabled && fnStatus.available, onModeChange: setMode,
     onTranslationLanguageChange: async language => { await invoke("set_translation_language", { language }); setCurrentConfig({ ...configRef.current, translation_language: language }); },
-    onError: message => { setError(message); if (message) showMain(); }, onMissingToken: () => { setSetupStep("token"); setSetupOpen(true); showMain(); },
-    onResult: value => { setResult(value); setPage("home"); if (value.mode === "ask" || value.warning) showMain(); }, onHistoryRefresh: refreshHistory,
+    onError: setError, onMissingTranscriptionCredential: () => { setSetupStep("token"); setSetupOpen(true); showMain(); },
+    onResult: value => { setResult(value); setPage("home"); }, onHistoryRefresh: refreshHistory,
   });
   // An uninserted result remains in memory until the user dismisses it.
   const updateIdle = ready && !dictation.busy && !saving && settingsTab === null && !setupOpen && (!result || result.inserted);
@@ -63,7 +65,7 @@ export default function App() {
       if (!disposed) {
         const loaded = normalizeConfig(value);
         setCurrentConfig(loaded); setReady(true);
-        if (!setupChecked.current) { setupChecked.current = true; if (!loaded.chatgpt_token.trim()) setSetupOpen(true); }
+        if (!setupChecked.current) { setupChecked.current = true; if (!transcriptionReady(loaded)) setSetupOpen(true); }
       }
     }).catch(error => report("無法載入設定：", error));
     void invoke<AudioDevice[]>("list_audio_devices").then(value => { if (!disposed) setDevices(value); }).catch(error => report("無法載入麥克風：", error));
@@ -99,11 +101,22 @@ export default function App() {
     try {
       const next = prepareConfig(value);
       await invoke("set_config", { config: next });
-      setCurrentConfig(redactProviderKeys(next));
+      setCurrentConfig(redactApiKeys(next));
       setError(""); setNotice("設定已儲存");
     } finally { saveRef.current = false; setSaving(false); }
   };
   const patchConfig = (patch: Partial<AppConfig>) => persistConfig({ ...configRef.current, ...patch });
+  const saveTranscriptionConnection = (service: TranscriptionService, credential?: string) => {
+    const next = withTranscriptionService(configRef.current, service);
+    if (!credential) return persistConfig(next);
+    if (service === "chatgpt") return persistConfig({ ...next, chatgpt_token: credential });
+    const provider = speechProvider(next);
+    if (!provider) throw new Error("請選擇語音辨識服務。");
+    const updated = provider.id === OPENAI_DIRECT_PROVIDER_ID
+      ? { ...next, openai_api_key: credential }
+      : storeProvider(next, { ...provider, api_key: credential });
+    return persistConfig(updated).then(() => { delete modelCatalogs.current[provider.id]; });
+  };
   const change = async (patch: Partial<AppConfig>) => { try { await patchConfig(patch); } catch (error) { setError(String(error)); } };
   const copyText = async (text: string) => {
     try { await invoke("copy_to_clipboard", { text }); setNotice("已複製，可按 ⌘V 貼上"); }
@@ -132,6 +145,10 @@ export default function App() {
   const openSettings = (tab: SettingsTab = "general") => { if (ready && !dictation.busy && !saveRef.current && !dictation.updateLocked()) setSettingsTab(tab); };
   const openSetup = (step: SetupStep = "token") => { if (ready && !dictation.busy && !saveRef.current && !dictation.updateLocked()) { setSettingsTab(null); setSetupStep(step); setSetupOpen(true); } };
   const provider = activeProvider(config);
+  const searchReady = supportsWebSearch(config);
+  const speechReady = transcriptionReady(config);
+  const apiTranscription = config.transcription_service !== "chatgpt";
+  const webTokenExpired = !apiTranscription && error.includes("ChatGPT Token 已失效（401）");
   const fnReady = config.fn_shortcut_enabled && fnStatus?.enabled && fnStatus.available;
   const fnShortcuts: Partial<Record<DictationMode, string>> = { dictate: "Fn", translate: "Fn+Shift", ask: "Fn+Space" };
   const needsAI = mode !== "dictate" || config.text_mode === "polish";
@@ -144,19 +161,26 @@ export default function App() {
     <div className="app-shell" inert={settingsTab !== null || setupOpen || updater.phase === "installing"}>
       <aside className="app-sidebar"><div className="sidebar-drag" data-tauri-drag-region /><div className="brand"><AudioLines size={24} strokeWidth={2.4} /><span>GPT-Typeless</span></div>
         <nav className="main-navigation" aria-label="主要導覽">{navigation.map(([id, Icon, label]) => <button key={id} className={page === id ? "selected" : ""} aria-current={page === id ? "page" : undefined} onClick={() => setPage(id)}><Icon size={18} />{label}</button>)}</nav>
-        <div className="sidebar-bottom"><div className="sidebar-state"><span className={`status-dot ${dictation.status}`} /><span className="status-text">{dictation.testing ? "麥克風測試中" : ready && !config.chatgpt_token.trim() ? "尚未設定" : statusLabels[dictation.status]}</span></div><button className="sidebar-settings" id="open-settings" disabled={!ready || dictation.busy || saving} onClick={() => openSettings()}><Settings2 size={18} /><span>設定</span></button><button className="sidebar-setup" disabled={!ready || dictation.busy || saving} onClick={() => openSetup()}>設定教學 <ChevronRight size={13} /></button><small>GPT-Typeless v1.3.4</small></div>
+        <div className="sidebar-bottom"><div className="sidebar-state"><span className={`status-dot ${dictation.status}`} /><span className="status-text">{dictation.testing ? "麥克風測試中" : ready && !speechReady ? "尚未設定" : statusLabels[dictation.status]}</span></div><button className="sidebar-settings" id="open-settings" disabled={!ready || dictation.busy || saving} onClick={() => openSettings()}><Settings2 size={18} /><span>設定</span></button><button className="sidebar-setup" disabled={!ready || dictation.busy || saving} onClick={() => openSetup()}>設定教學 <ChevronRight size={13} /></button><small>GPT-Typeless v1.3.5</small></div>
       </aside>
       <main className={`app-content ${page === "home" ? "home-page" : ""}`} id="main-content">
         <div className="content-drag" data-tauri-drag-region />
-        {error && <div className="error-banner" role="alert"><p className="error-message">{error}</p>{/(401|403)/.test(error) && <button className="text-button" disabled={disabled} onClick={() => openSetup()}>更新 Token</button>}<button className="icon-button" aria-label="關閉錯誤訊息" onClick={() => setError("")}><X size={16} /></button></div>}
+        {error && <div className="error-banner" role="alert">
+          <p className="error-message">{error}</p>
+          {/(401|403)/.test(error) && <div className="error-actions">
+            <button className="text-button" disabled={disabled} onClick={() => apiTranscription ? openSettings("providers") : openSetup()}>{apiTranscription ? "更新 API 金鑰" : "更新 Token"}</button>
+            {webTokenExpired && <button className="text-button" disabled={disabled} onClick={() => openSettings("providers")}>改用 API 金鑰</button>}
+          </div>}
+          <button className="icon-button" aria-label="關閉錯誤訊息" onClick={() => setError("")}><X size={16} /></button>
+        </div>}
         {!ready && <div className="loading-panel" role="status">正在載入本機設定… <button className="text-button" onClick={() => setReload(value => value + 1)}>重新載入</button></div>}
         {page === "home" && <>
           <header className="home-heading"><h1>動口，就能完成。</h1><p>讓想法直接成為文字。</p></header>
           {updater.phase === "ready" && <div className="setup-needed" role="status"><span>{!updateIdle ? "更新已下載，請先完成目前工作。" : config.auto_update_enabled ? "更新已下載，閒置時會自動安裝。" : "更新已下載。"}</span><button className="button" disabled={!updateIdle} onClick={() => void updater.install()}>立即安裝</button></div>}
           <div className="home-layout"><div className="home-primary">
-            {ready && !config.chatgpt_token.trim() && <div className="setup-needed"><span>先完成設定，就可以開始語音輸入。</span><button className="button" disabled={disabled} onClick={() => openSetup()}>開始設定 <ChevronRight size={14} /></button></div>}
+            {ready && !speechReady && <div className="setup-needed"><span>先完成設定，就可以開始語音輸入。</span><button className="button" disabled={disabled} onClick={() => openSetup()}>開始設定 <ChevronRight size={14} /></button></div>}
             <section className="dictation-panel" aria-label="語音輸入模式"><div className="mode-list">{modes.map(item => <button key={item.id} className={`mode-row ${mode === item.id ? "active" : ""}`} aria-pressed={mode === item.id} disabled={disabled} onClick={() => setMode(item.id)}><span className="mode-icon"><item.icon size={21} /></span><span className="mode-description"><strong>{item.title}</strong><small>{item.description}</small></span>{fnReady && fnShortcuts[item.id] ? <Keycaps shortcut={fnShortcuts[item.id]!} /> : mode === item.id ? <Keycaps shortcut={config.hotkey} /> : <ChevronRight size={17} className="mode-chevron" />}</button>)}</div>
-              <div className="mode-options">{mode === "dictate" ? <div className="segmented"><button aria-pressed={config.text_mode === "raw"} disabled={disabled} onClick={() => void change({ text_mode: "raw" })}>辨識原文</button><button aria-pressed={config.text_mode === "polish"} disabled={disabled} onClick={() => void change({ text_mode: "polish" })}>AI 潤飾</button></div> : mode === "translate" ? <label>翻譯為 <select aria-label="翻譯目標語言" value={config.translation_language} disabled={disabled} onChange={e => void change({ translation_language: e.target.value })}>{!languageOptions.some(([value]) => value === config.translation_language) && <option value={config.translation_language}>{config.translation_language}</option>}{languageOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label> : mode === "edit" ? <span>請先選取要修改的文字；選取內容會傳送到你設定的 AI 服務。</span> : <div className="ask-options"><div><span>網上搜尋（Gemini）</span><Toggle label="網上搜尋（Gemini）" checked={config.web_search_enabled} disabled={disabled || provider?.kind !== "gemini"} onChange={value => void change({ web_search_enabled: value })} /></div><small>提問時，如有選取文字，內容會傳送到你設定的 AI 服務。</small><small>{provider?.kind === "gemini" ? config.web_search_enabled ? "僅問 AI 會使用 Google Search 並附上來源。" : "按需要啟用 Google Search；只在提問後發送請求。" : "需要在 AI 服務選取已配置的 Gemini。"}</small></div>}</div>
+              <div className="mode-options">{mode === "dictate" ? <div className="segmented"><button aria-pressed={config.text_mode === "raw"} disabled={disabled} onClick={() => void change({ text_mode: "raw" })}>辨識原文</button><button aria-pressed={config.text_mode === "polish"} disabled={disabled} onClick={() => void change({ text_mode: "polish" })}>AI 潤飾</button></div> : mode === "translate" ? <label>翻譯為 <select aria-label="翻譯目標語言" value={config.translation_language} disabled={disabled} onChange={e => void change({ translation_language: e.target.value })}>{!languageOptions.some(([value]) => value === config.translation_language) && <option value={config.translation_language}>{config.translation_language}</option>}{languageOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label> : mode === "edit" ? <span>請先選取要修改的文字；選取內容會傳送到你設定的 AI 服務。</span> : <div className="ask-options"><div><span>網上搜尋</span><Toggle label="網上搜尋" checked={searchReady && config.web_search_enabled} disabled={disabled || !searchReady} onChange={value => void change({ web_search_enabled: value })} /></div><small>{searchReady ? "啟用後，問 AI 嘅回答會附上來源。" : "請先設定 ChatGPT 或 Gemini 文字服務。"}</small><small>提問時，如有選取文字，內容會傳送到你設定的 AI 服務。</small></div>}</div>
               {needsAI && !provider && <div className="dependency-note">此模式需要 AI 服務與金鑰。未設定時會保留原文。<button disabled={disabled} className="text-button" onClick={() => openSettings("providers")}>設定 AI <ChevronRight size={13} /></button></div>}
               <div className="recording-actions"><div><p className="status-message" role="status">{dictation.message || (fnReady && mode !== "edit" ? "Fn 快捷鍵按一下開始，再按一下完成。" : config.shortcut_behavior === "hold" ? "按住快捷鍵說話，鬆開完成。" : "按一下快捷鍵開始，再按一下完成。")}</p>{(dictation.status === "recording" || dictation.status === "processing") && <span className="recording-time">{formatDuration(dictation.elapsed)}</span>}</div><div className="record-buttons">{(dictation.status === "starting" || dictation.recording) && <button className="icon-button cancel-recording" aria-label="取消錄音" onClick={() => void dictation.cancelRecording()}><X size={18} /></button>}<button className={`button primary record-btn ${dictation.recording ? "recording" : ""}`} disabled={dictation.recordDisabled || saving} aria-pressed={dictation.recording} onClick={() => { setNotice(""); dictation.recordClick(); }}>{dictation.recording ? <Square size={14} fill="currentColor" /> : <Mic size={16} />}{dictation.recording ? "完成" : dictation.status === "starting" ? "啟動中…" : dictation.status === "processing" ? "處理中…" : "開始說話"}</button></div></div>
             </section>
@@ -166,11 +190,18 @@ export default function App() {
           </div><aside className="home-secondary"><section className="usage-panel"><h2>本機記錄</h2><div><Clock3 size={18} /><strong>{formatDuration(duration)}</strong><span>錄音時長</span></div><div><AudioLines size={18} /><strong>{wordCount.toLocaleString("zh-Hant")}</strong><span>文字字元</span></div><div><TextQuote size={18} /><strong>{history.length}</strong><span>筆記錄</span></div><p>依目前保留的歷史計算</p></section><section className="insertion-panel"><div><ShieldCheck size={18} /><h2>自動插入</h2><Toggle checked={config.auto_insert} disabled={disabled} label="自動插入文字" onChange={value => void change({ auto_insert: value })} /></div><p>{!config.auto_insert ? "完成後手動複製文字。" : permission?.trusted && permission.post_event ? "文字會回到原來的輸入位置。" : permission ? "需要控制其他 App 權限。" : "尚未確認控制其他 App 權限。"}</p>{config.auto_insert && <button className="text-button" disabled={disabled} onClick={() => openSetup("permission")}>{permission?.trusted && permission.post_event ? "查看權限" : "設定權限"} <ChevronRight size={13} /></button>}</section><section className="ai-summary"><AudioLines size={16} /><span>{provider ? provider.name : "AI 尚未啟用"}</span><button className="icon-button" aria-label="設定 AI 服務" disabled={disabled} onClick={() => openSettings("providers")}><Settings2 size={15} /></button></section></aside></div>
         </>}
         {page === "history" && <HistoryPage history={history} enabled={config.history_enabled} busy={disabled} onEnabled={value => patchConfig({ history_enabled: value })} onCopy={copyText} onDelete={deleteHistory} onUpdate={updateHistory} onClear={async () => { await invoke("clear_all_history"); setHistory([]); }} />}
+        {page === "usage" && <UsagePage visible={ready && settingsTab === null && !setupOpen} />}
         {(page === "dictionary" || page === "snippets") && <VocabularyPage key={page} kind={page} dictionary={config.dictionary} snippets={config.snippets} busy={disabled} onDictionary={dictionary => patchConfig({ dictionary })} onSnippets={snippets => patchConfig({ snippets })} />}
       </main>
     </div>
     {notice && <div className="toast" role="status"><Check size={15} />{notice}</div>}
-    {setupOpen && <SetupWizard initialStep={setupStep} config={config} permission={permission} fnStatus={fnStatus} onClose={() => setSetupOpen(false)} onSaveToken={token => patchConfig({ chatgpt_token: token })} onRequestPermission={openPermissionSettings} onRequestPostEvent={requestPostEvent} onRefreshPermission={refreshPermission} onRevealApp={revealRunningApp} onEnableFn={enableFn} onRequestFnPermission={requestFnPermission} onRefreshFn={refreshFn} testMicrophone={dictation.testMicrophone} testing={dictation.testing} microphoneMessage={dictation.microphoneMessage} microphoneError={dictation.microphoneError} />}
-    {settingsTab && <SettingsDialog config={config} devices={devices} permission={permission} fnStatus={fnStatus} onRequestFnPermission={requestFnPermission} onRefreshFn={refreshFn} initialTab={settingsTab} onClose={() => setSettingsTab(null)} onSave={persistConfig} onRefreshDevices={async () => setDevices(await invoke<AudioDevice[]>("list_audio_devices"))} onRequestPermission={requestPermission} onKeyCleared={id => setCurrentConfig({ ...configRef.current, providers: configRef.current.providers.map(p => p.id === id ? { ...p, has_key: false, api_key: "" } : p) })} testMicrophone={dictation.testMicrophone} testing={dictation.testing} microphoneMessage={dictation.microphoneMessage} microphoneError={dictation.microphoneError} updateMessage={updater.message} onCheckUpdate={updater.check} />}
+    {setupOpen && <SetupWizard initialStep={setupStep} config={config} permission={permission} fnStatus={fnStatus} onClose={() => setSetupOpen(false)} onSaveConnection={saveTranscriptionConnection} onRequestPermission={openPermissionSettings} onRequestPostEvent={requestPostEvent} onRefreshPermission={refreshPermission} onRevealApp={revealRunningApp} onEnableFn={enableFn} onRequestFnPermission={requestFnPermission} onRefreshFn={refreshFn} testMicrophone={dictation.testMicrophone} testing={dictation.testing} microphoneMessage={dictation.microphoneMessage} microphoneError={dictation.microphoneError} />}
+    {settingsTab && <SettingsDialog config={config} devices={devices} permission={permission} fnStatus={fnStatus} onRequestFnPermission={requestFnPermission} onRefreshFn={refreshFn} initialTab={settingsTab} onClose={() => setSettingsTab(null)} onSave={persistConfig} onRefreshDevices={async () => setDevices(await invoke<AudioDevice[]>("list_audio_devices"))} onRequestPermission={requestPermission}
+      modelCatalogs={modelCatalogs.current} onCatalogsSaved={catalogs => { modelCatalogs.current = catalogs; }}
+      onKeyCleared={id => {
+        delete modelCatalogs.current[id];
+        setCurrentConfig({ ...configRef.current, providers: configRef.current.providers.map(p => p.id === id ? { ...p, has_key: false, api_key: "" } : p) });
+      }}
+      testMicrophone={dictation.testMicrophone} testing={dictation.testing} microphoneMessage={dictation.microphoneMessage} microphoneError={dictation.microphoneError} updateMessage={updater.message} onCheckUpdate={updater.check} />}
   </>;
 }

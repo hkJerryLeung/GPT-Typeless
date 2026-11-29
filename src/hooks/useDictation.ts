@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
-import { languageOptions, type AppConfig, type DictationMode, type DictationResult, type RecordingStatus, type VoiceStatus } from "../types";
+import { languageOptions, transcriptionReady, type AppConfig, type DictationMode, type DictationResult, type RecordingStatus, type VoiceStatus } from "../types";
 
 interface Options {
   config: AppConfig; ready: boolean; mode: DictationMode; recordingBlocked?: boolean;
@@ -11,7 +11,7 @@ interface Options {
   onResult: (result: DictationResult) => void;
   onHistoryRefresh: () => Promise<void>;
   onError: (message: string) => void;
-  onMissingToken: () => void;
+  onMissingTranscriptionCredential: () => void;
 }
 
 export function useDictation(options: Options) {
@@ -100,7 +100,7 @@ export function useDictation(options: Options) {
 
   const beginRecording = (source: "button" | "hotkey" | "fn", requestedMode = latest.current.mode): boolean => {
     if (!latest.current.ready || latest.current.recordingBlocked || updateLockRef.current || startPromiseRef.current || stopPromiseRef.current || cancelPromiseRef.current || recordingRef.current || microphoneTestRef.current) return false;
-    if (!latest.current.config.chatgpt_token.trim()) { latest.current.onMissingToken(); return false; }
+    if (!transcriptionReady(latest.current.config)) { latest.current.onMissingTranscriptionCredential(); return false; }
     ownerRef.current = source;
     cancelRequestedRef.current = false;
     languageSaveFailedRef.current = false;

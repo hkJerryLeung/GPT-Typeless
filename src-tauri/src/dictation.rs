@@ -38,14 +38,9 @@ pub fn prepare(
         };
     }
     let result = (|| {
-        let provider = config
-            .providers
-            .iter()
-            .find(|p| Some(&p.id) == config.active_provider_id.as_ref())
-            .ok_or("請先喺 AI 設定選擇供應商同模型")?;
-        let key = storage.provider_key(&provider.id)?;
+        let (provider, key) = storage.text_provider(config, None)?;
         let request = build_text_request(ai_mode, &local, selection, app_name, config);
-        text_ai::process(provider, &key, &request)
+        storage.record_api_response(text_ai::process(&provider, &key, &request)?)
     })();
     match result {
         Ok(text) => PreparedText {

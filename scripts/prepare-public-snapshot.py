@@ -35,6 +35,7 @@ src/main.tsx
 src/types.ts
 src/vite-env.d.ts
 src/components/AnswerText.tsx
+src/components/ApiSettings.tsx
 src/components/HistoryPage.tsx
 src/components/Icons.tsx
 src/components/Modal.tsx
@@ -42,6 +43,7 @@ src/components/NativeControls.tsx
 src/components/Settings.tsx
 src/components/SetupDrag.tsx
 src/components/SetupWizard.tsx
+src/components/UsagePage.tsx
 src/components/VocabularyPage.tsx
 src/components/VoiceOverlay.tsx
 src/components/dictionaryCsv.ts
@@ -110,6 +112,7 @@ src-tauri/icons/icon.icns
 src-tauri/icons/icon.ico
 src-tauri/icons/icon.png
 src-tauri/src/api.rs
+src-tauri/src/api_usage.rs
 src-tauri/src/audio.rs
 src-tauri/src/dictation.rs
 src-tauri/src/fn_shortcut.rs
@@ -117,6 +120,8 @@ src-tauri/src/lib.rs
 src-tauri/src/macos_input.rs
 src-tauri/src/main.rs
 src-tauri/src/microphone.rs
+src-tauri/src/model-prices.json
+src-tauri/src/models.rs
 src-tauri/src/recording_shortcut.rs
 src-tauri/src/setup_drag.rs
 src-tauri/src/single_key_shortcut.rs
@@ -124,6 +129,7 @@ src-tauri/src/storage.rs
 src-tauri/src/text_ai.rs
 src-tauri/src/prompts/polish.txt
 src-tauri/src/updater.rs
+src-tauri/src/voice_panel.rs
 test/dictionary-csv.mjs
 test/frontend-regression.mjs
 test/voice-language.mjs

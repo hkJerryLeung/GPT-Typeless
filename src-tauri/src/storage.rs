@@ -1,13 +1,33 @@
+use crate::api_usage::{Metered, UsageLedger, UsageReport};
+use crate::text_ai::{
+    self, ProviderConfig, GEMINI_BASE_URL, GEMINI_DIRECT_PROVIDER_ID, OPENAI_BASE_URL,
+    OPENAI_DIRECT_PROVIDER_ID,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TranscriptionService {
+    #[default]
+    ChatGpt,
+    OpenAi,
+    Gemini,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub chatgpt_token: String,
+    pub transcription_service: TranscriptionService,
+    pub transcription_provider_id: Option<String>,
+    #[serde(skip_serializing)]
+    pub openai_api_key: Option<String>,
+    #[serde(skip_deserializing)]
+    pub has_openai_key: bool,
     pub oai_client_build_number: String,
     pub oai_client_version: String,
     pub oai_device_id: String,
@@ -23,7 +43,7 @@ pub struct AppConfig {
     pub tone: String,
     pub custom_instructions: String,
     pub active_provider_id: Option<String>,
-    pub providers: Vec<crate::text_ai::ProviderConfig>,
+    pub providers: Vec<ProviderConfig>,
     pub dictionary: Vec<DictionaryEntry>,
     pub snippets: Vec<Snippet>,
     pub app_rules: Vec<AppRule>,
@@ -39,6 +59,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             chatgpt_token: String::new(),
+            transcription_service: TranscriptionService::default(),
+            transcription_provider_id: None,
+            openai_api_key: None,
+            has_openai_key: false,
             oai_client_build_number: String::new(),
             oai_client_version: String::new(),
             oai_device_id: String::new(),
@@ -70,6 +94,32 @@ impl Default for AppConfig {
             voice_bar_enabled: true,
             appearance: "system".into(),
         }
+    }
+}
+
+impl AppConfig {
+    fn provider(&self, id: &str) -> Option<ProviderConfig> {
+        self.providers
+            .iter()
+            .find(|provider| provider.id == id)
+            .cloned()
+            .or_else(|| (id == OPENAI_DIRECT_PROVIDER_ID).then(text_ai::openai_direct_provider))
+    }
+
+    pub fn speech_provider(&self) -> Result<Option<ProviderConfig>, String> {
+        let (kind, default_id) = match self.transcription_service {
+            TranscriptionService::ChatGpt => return Ok(None),
+            TranscriptionService::OpenAi => ("openai", OPENAI_DIRECT_PROVIDER_ID),
+            TranscriptionService::Gemini => ("gemini", GEMINI_DIRECT_PROVIDER_ID),
+        };
+        let id = self
+            .transcription_provider_id
+            .as_deref()
+            .unwrap_or(default_id);
+        self.provider(id)
+            .filter(|provider| provider.kind == kind && provider.official_api_root().is_some())
+            .map(Some)
+            .ok_or_else(|| "請喺 AI 服務選擇 ChatGPT 或 Gemini 官方 API 做語音辨識。".into())
     }
 }
 
@@ -114,6 +164,7 @@ pub struct TranscriptionHistory {
 pub struct Storage {
     directory: PathBuf,
     lock: Arc<Mutex<()>>,
+    pending_usage: Arc<Mutex<UsageLedger>>,
 }
 
 impl Storage {
@@ -130,11 +181,61 @@ impl Storage {
         Ok(Self {
             directory,
             lock: Arc::new(Mutex::new(())),
+            pending_usage: Arc::new(Mutex::new(UsageLedger::default())),
         })
     }
 
     pub fn recordings_dir(&self) -> PathBuf {
         self.directory.join("recordings")
+    }
+
+    pub fn record_api_response<T>(&self, reply: Metered<T>) -> Result<T, String> {
+        if let Ok(mut pending) = self.pending_usage.lock() {
+            pending.add(reply.usage);
+            let _ = self.flush_usage(&mut pending);
+        }
+        reply.output
+    }
+
+    pub fn usage_report(&self) -> Result<UsageReport, String> {
+        let mut pending = self
+            .pending_usage
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if !pending.is_empty() {
+            if let Ok(ledger) = self.flush_usage(&mut pending) {
+                return Ok(ledger.report(false));
+            }
+        }
+        let mut ledger = self.read_usage()?;
+        ledger.merge(&pending);
+        Ok(ledger.report(!pending.is_empty()))
+    }
+
+    fn read_usage(&self) -> Result<UsageLedger, String> {
+        match fs::read(self.directory.join("api-usage.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(UsageLedger::default())
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn flush_usage(&self, pending: &mut UsageLedger) -> Result<UsageLedger, String> {
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.directory.join("api-usage.lock"))
+            .map_err(|error| error.to_string())?;
+        lock_file.lock().map_err(|error| error.to_string())?;
+        let mut ledger = self.read_usage()?;
+        ledger.merge(pending);
+        let bytes = serde_json::to_vec(&ledger).map_err(|error| error.to_string())?;
+        atomic_write(&self.directory.join("api-usage.json"), &bytes)?;
+        *pending = UsageLedger::default();
+        Ok(ledger)
     }
 
     pub fn load_settings(&self) -> Result<AppConfig, String> {
@@ -147,11 +248,13 @@ impl Storage {
     }
 
     pub fn load_config(&self) -> Result<AppConfig, String> {
+        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
         let mut config = self.load_settings()?;
         #[cfg(target_os = "macos")]
         {
-            config.chatgpt_token = load_token()?;
+            config.chatgpt_token = self.chatgpt_token()?;
         }
+        config.has_openai_key = !self.openai_api_key()?.is_empty();
         for provider in &mut config.providers {
             provider.api_key.clear();
             provider.has_key = !self.provider_key(&provider.id)?.is_empty();
@@ -161,27 +264,95 @@ impl Storage {
 
     pub fn save_config(&self, config: &AppConfig) -> Result<(), String> {
         let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        let openai_key = config
+            .openai_api_key
+            .as_deref()
+            .map(normalize_openai_key)
+            .transpose()?;
+        #[cfg(not(target_os = "macos"))]
+        if openai_key.is_some() {
+            return Err("呢個版本只支援 macOS 鑰匙圈".into());
+        }
         let mut ids = std::collections::HashSet::new();
         for provider in &config.providers {
             validate_provider_id(&provider.id)?;
-            if !ids.insert(provider.id.clone()) {
+            if !ids.insert(&provider.id) {
                 return Err("供應商識別重複".into());
             }
+            validate_builtin_provider(provider)?;
             if !provider.model.trim().is_empty() || !provider.polish_model.trim().is_empty() {
-                crate::text_ai::validate_provider(provider)?;
+                text_ai::validate_provider(provider)?;
             }
         }
+        config.speech_provider()?;
+        let bytes = settings_bytes(config)?;
         #[cfg(target_os = "macos")]
-        save_token(&config.chatgpt_token)?;
-        for provider in &config.providers {
-            if !provider.api_key.trim().is_empty() {
-                save_provider_key(&provider.id, provider.api_key.trim())?;
+        return save_credentials_and_settings(
+            config,
+            openai_key,
+            &self.directory.join("settings.json"),
+            &bytes,
+        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            if config
+                .providers
+                .iter()
+                .any(|provider| !provider.api_key.trim().is_empty())
+            {
+                return Err("呢個版本只支援 macOS 鑰匙圈".into());
+            }
+            atomic_write(&self.directory.join("settings.json"), &bytes)
+        }
+    }
+
+    pub fn chatgpt_token(&self) -> Result<String, String> {
+        #[cfg(target_os = "macos")]
+        {
+            load_token()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(self.load_settings()?.chatgpt_token)
+        }
+    }
+
+    pub fn openai_api_key(&self) -> Result<String, String> {
+        #[cfg(target_os = "macos")]
+        {
+            keychain_read(OPENAI_KEY_ACCOUNT)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(String::new())
+        }
+    }
+
+    pub fn text_provider(
+        &self,
+        config: &AppConfig,
+        provider_id: Option<&str>,
+    ) -> Result<(ProviderConfig, String), String> {
+        let id = provider_id
+            .or(config.active_provider_id.as_deref())
+            .ok_or("請先喺 AI 設定選擇供應商同模型")?;
+        let provider = config.provider(id).ok_or("搵唔到所選供應商")?;
+        validate_builtin_provider(&provider)?;
+        Ok((provider, self.provider_key(id)?))
+    }
+
+    pub fn draft_provider_key(&self, provider: &ProviderConfig) -> Result<String, String> {
+        validate_builtin_provider(provider)?;
+        let entered_key = provider.api_key.trim();
+        if !entered_key.is_empty() {
+            return Ok(entered_key.into());
+        }
+        if let Some(saved) = self.load_settings()?.provider(&provider.id) {
+            if saved.kind != provider.kind || saved.base_url.trim() != provider.base_url.trim() {
+                return Err("API 服務已更改，請重新輸入金鑰。".into());
             }
         }
-        atomic_write(
-            &self.directory.join("settings.json"),
-            &settings_bytes(config)?,
-        )
+        self.provider_key(&provider.id)
     }
 
     // The live voice bar changes only this setting. Do not load or rewrite
@@ -251,6 +422,9 @@ impl Storage {
 
     pub fn provider_key(&self, id: &str) -> Result<String, String> {
         validate_provider_id(id)?;
+        if id == OPENAI_DIRECT_PROVIDER_ID {
+            return self.openai_api_key();
+        }
         #[cfg(target_os = "macos")]
         {
             keychain_read(&format!("provider:{id}"))
@@ -263,6 +437,7 @@ impl Storage {
 
     pub fn clear_provider_key(&self, id: &str) -> Result<(), String> {
         validate_provider_id(id)?;
+        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
         #[cfg(target_os = "macos")]
         {
             keychain_write(&format!("provider:{id}"), "")
@@ -304,9 +479,11 @@ impl Storage {
 
 fn settings_bytes(config: &AppConfig) -> Result<Vec<u8>, String> {
     let mut settings = serde_json::to_value(config).map_err(|e| e.to_string())?;
+    let object = settings.as_object_mut().ok_or("設定格式無效")?;
+    object.remove("has_openai_key");
     #[cfg(target_os = "macos")]
-    settings.as_object_mut().unwrap().remove("chatgpt_token");
-    if let Some(providers) = settings.get_mut("providers").and_then(|p| p.as_array_mut()) {
+    object.remove("chatgpt_token");
+    if let Some(providers) = object.get_mut("providers").and_then(|p| p.as_array_mut()) {
         for provider in providers {
             if let Some(object) = provider.as_object_mut() {
                 object.remove("api_key");
@@ -345,10 +522,28 @@ pub fn normalize_token(token: &str) -> Result<String, String> {
     Ok(token.into())
 }
 
+fn normalize_openai_key(key: &str) -> Result<&str, String> {
+    if key.is_empty() {
+        return Ok("");
+    }
+    let key = key.trim();
+    if !key.starts_with("sk-")
+        || key.len() <= 3
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err("請貼上以 sk- 開頭嘅 OpenAI API 金鑰".into());
+    }
+    Ok(key)
+}
+
 #[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "com.gpttypeless";
 #[cfg(target_os = "macos")]
 const KEYCHAIN_ACCOUNT: &str = "chatgpt-token";
+#[cfg(target_os = "macos")]
+const OPENAI_KEY_ACCOUNT: &str = "openai-api-key";
 
 #[cfg(target_os = "macos")]
 fn load_token() -> Result<String, String> {
@@ -356,21 +551,6 @@ fn load_token() -> Result<String, String> {
         Ok(bytes) => String::from_utf8(bytes).map_err(|_| "鑰匙圈內嘅 Token 格式無效".into()),
         Err(e) if e.code() == -25300 => Ok(String::new()),
         Err(e) => Err(format!("無法讀取 macOS 鑰匙圈: {e}")),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn save_token(token: &str) -> Result<(), String> {
-    use security_framework::passwords::{delete_generic_password, set_generic_password};
-    if token.is_empty() {
-        match delete_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT) {
-            Ok(()) => Ok(()),
-            Err(e) if e.code() == -25300 => Ok(()),
-            Err(e) => Err(format!("無法移除鑰匙圈 Token: {e}")),
-        }
-    } else {
-        set_generic_password(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT, token.as_bytes())
-            .map_err(|e| format!("無法儲存 Token 到 macOS 鑰匙圈: {e}"))
     }
 }
 
@@ -384,6 +564,18 @@ fn validate_provider_id(id: &str) -> Result<(), String> {
         return Err("供應商識別無效".into());
     }
     Ok(())
+}
+
+fn validate_builtin_provider(provider: &ProviderConfig) -> Result<(), String> {
+    match provider.id.as_str() {
+        OPENAI_DIRECT_PROVIDER_ID if provider.official_api_root() != Some(OPENAI_BASE_URL) => {
+            Err("ChatGPT API 金鑰只可連接 OpenAI 官方 API。".into())
+        }
+        GEMINI_DIRECT_PROVIDER_ID if provider.official_api_root() != Some(GEMINI_BASE_URL) => {
+            Err("Gemini API 金鑰只可連接 Gemini 官方 API。".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -410,21 +602,123 @@ fn keychain_write(account: &str, key: &str) -> Result<(), String> {
     }
 }
 
-fn save_provider_key(id: &str, key: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        keychain_write(&format!("provider:{id}"), key)
+#[cfg(target_os = "macos")]
+fn save_credentials_and_settings(
+    config: &AppConfig,
+    openai_key: Option<&str>,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let mut changes = vec![(KEYCHAIN_ACCOUNT.to_owned(), config.chatgpt_token.as_str())];
+    if let Some(key) = openai_key {
+        changes.push((OPENAI_KEY_ACCOUNT.into(), key));
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (id, key);
-        Err("呢個版本只支援 macOS 鑰匙圈".into())
+    for provider in &config.providers {
+        let key = provider.api_key.trim();
+        if provider.id != OPENAI_DIRECT_PROVIDER_ID && !key.is_empty() {
+            changes.push((format!("provider:{}", provider.id), key));
+        }
     }
+    let mut applied = Vec::new();
+    let saved = (|| {
+        for (account, key) in &changes {
+            let previous = keychain_read(account)?;
+            if previous != *key {
+                keychain_write(account, key)?;
+                applied.push((account, previous));
+            }
+        }
+        atomic_write(path, bytes)
+    })();
+    if let Err(error) = saved {
+        let mut restoration_failed = false;
+        for (account, previous) in applied.into_iter().rev() {
+            restoration_failed |= keychain_write(account, &previous).is_err();
+        }
+        if restoration_failed {
+            return Err(format!("{error}。部分金鑰無法還原，請檢查 macOS 鑰匙圈。"));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_persists_across_instances_and_keeps_unpriced_calls() {
+        use crate::api_usage::{Provider, Usage};
+
+        let directory = std::env::temp_dir().join(format!(
+            "gpttypeless-usage-concurrent-{}",
+            std::process::id()
+        ));
+        let initial = Storage::new(directory.clone()).unwrap();
+        let empty = serde_json::to_value(initial.usage_report().unwrap()).unwrap();
+        assert_eq!(empty["total_usd"], 0.0);
+        assert_eq!(empty["rows"], serde_json::json!([]));
+        let workers: Vec<_> = (0..8)
+            .map(|request| {
+                let store = Storage::new(directory.clone()).unwrap();
+                std::thread::spawn(move || {
+                    let output = store.record_api_response(Metered {
+                        output: Err::<(), _>("No complete output".into()),
+                        usage: Usage {
+                            provider: Provider::Gemini,
+                            model: "fixture-model".into(),
+                            estimated_usd: (request < 6).then_some(0.001),
+                        },
+                    });
+                    assert!(output.is_err());
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let reloaded = Storage::new(directory.clone()).unwrap();
+        let report = serde_json::to_value(reloaded.usage_report().unwrap()).unwrap();
+        assert_eq!(report["rows"][0]["requests"], 8);
+        assert_eq!(report["unpriced_requests"], 2);
+        assert_eq!(report["total_usd"], 0.006);
+        assert_eq!(report["unsaved"], false);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn usage_write_failure_keeps_the_output_and_retries_without_double_counting() {
+        use crate::api_usage::{Provider, Usage};
+
+        let directory =
+            std::env::temp_dir().join(format!("gpttypeless-usage-retry-{}", std::process::id()));
+        let storage = Storage::new(directory.clone()).unwrap();
+        let blocked_temp = directory.join("api-usage.json.tmp");
+        fs::create_dir(&blocked_temp).unwrap();
+        let result = storage.record_api_response(Metered {
+            output: Ok("Private transcript"),
+            usage: Usage {
+                provider: Provider::Openai,
+                model: "gpt-transcribe".into(),
+                estimated_usd: Some(0.001),
+            },
+        });
+        assert_eq!(result.unwrap(), "Private transcript");
+        let pending = serde_json::to_value(storage.usage_report().unwrap()).unwrap();
+        assert_eq!(pending["unsaved"], true);
+        assert_eq!(pending["total_usd"], 0.001);
+        fs::remove_dir(blocked_temp).unwrap();
+        for _ in 0..2 {
+            let saved = serde_json::to_value(storage.usage_report().unwrap()).unwrap();
+            assert_eq!(saved["unsaved"], false);
+            assert_eq!(saved["rows"][0]["requests"], 1);
+        }
+        assert!(!fs::read_to_string(directory.join("api-usage.json"))
+            .unwrap()
+            .contains("Private transcript"));
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn live_language_save_preserves_unrelated_settings_and_rejects_invalid_values() {
@@ -456,6 +750,13 @@ mod tests {
         assert!(config.auto_insert);
         assert!(config.auto_update_enabled);
         assert!(config.providers.is_empty());
+        assert!(config.transcription_service == TranscriptionService::ChatGpt);
+        config.transcription_service = TranscriptionService::OpenAi;
+        config.openai_api_key = Some("sk-test-local".into());
+        config.has_openai_key = true;
+        let response = serde_json::to_value(&config).unwrap();
+        assert!(response.get("openai_api_key").is_none());
+        assert_eq!(response["has_openai_key"], true);
         config.providers.push(crate::text_ai::ProviderConfig {
             id: "gemini-test".into(),
             name: "Gemini".into(),
@@ -463,16 +764,35 @@ mod tests {
             base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
             model: "fixture-model".into(),
             polish_model: "fixture-polish-model".into(),
+            speech_model: "gemini-3.5-transcribe".into(),
             api_key: "fixture-secret-never-persist".into(),
             has_key: true,
         });
         let encoded = String::from_utf8(settings_bytes(&config).unwrap()).unwrap();
         assert!(!encoded.contains("fixture-secret"));
+        assert!(!encoded.contains("sk-test-local"));
         assert!(!encoded.contains("api_key"));
         assert!(!encoded.contains("has_key"));
+        assert!(!encoded.contains("has_openai_key"));
         let saved: AppConfig = serde_json::from_str(&encoded).unwrap();
+        assert!(saved.transcription_service == TranscriptionService::OpenAi);
+        assert_eq!(
+            saved.speech_provider().unwrap().unwrap().id,
+            OPENAI_DIRECT_PROVIDER_ID
+        );
         assert_eq!(saved.providers[0].model, "fixture-model");
         assert_eq!(saved.providers[0].polish_model, "fixture-polish-model");
+        assert_eq!(saved.providers[0].speech_model, "gemini-3.5-transcribe");
+        let mut unified = saved;
+        unified.transcription_service = TranscriptionService::Gemini;
+        unified.transcription_provider_id = Some("gemini-test".into());
+        unified.active_provider_id = unified.transcription_provider_id.clone();
+        assert_eq!(
+            unified.speech_provider().unwrap().unwrap().id,
+            unified.active_provider_id.as_deref().unwrap()
+        );
+        unified.providers[0].base_url = "https://example.invalid/v1beta".into();
+        assert!(unified.speech_provider().is_err());
     }
 
     #[test]
@@ -492,6 +812,18 @@ mod tests {
         assert_eq!(normalize_token("  Bearer eyJtest  ").unwrap(), "eyJtest");
         assert!(normalize_token("sk-project-test").is_err());
         assert!(normalize_token("token\nother").is_err());
+    }
+
+    #[test]
+    fn openai_key_validation_distinguishes_removal_from_invalid_credentials() {
+        assert_eq!(
+            normalize_openai_key("  sk-proj-test_1 \n").unwrap(),
+            "sk-proj-test_1"
+        );
+        assert_eq!(normalize_openai_key("").unwrap(), "");
+        for input in ["   ", "session-token", "sk-", "sk-invalid\nkey"] {
+            assert!(normalize_openai_key(input).is_err());
+        }
     }
 
     #[cfg(target_os = "macos")]

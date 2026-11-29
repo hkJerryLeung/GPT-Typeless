@@ -18,9 +18,8 @@
 //!   insertion token or writable field, reading only bounded AXSelectedText.
 //!   On completion call `insert_text(token, &completed_text)`; on cancellation call
 //!   `cancel_target(token)`. A new capture invalidates the previous token.
-//!   If our app is frontmost on completion, insertion restores the captured app,
-//!   then validates its field/snapshot before clipboard or text mutation.
-//!   If an unrelated app is frontmost, it neither activates nor writes.
+//!   Insertion requires the captured app to remain active and validates its
+//!   original field and snapshot before clipboard or text mutation.
 //! - Every public function MUST run on the process main thread, e.g. inside
 //!   `AppHandle::run_on_main_thread`. Do not block the main thread waiting for that
 //!   closure. Only tokens, strings, errors and results cross async/thread boundaries;
@@ -790,7 +789,7 @@ mod platform {
     }
 
     /// Consume one target; native paste is selected before ANY text write.
-    /// If our app is frontmost, return focus to the validated original app first.
+    /// The captured app must still be active at insertion time.
     /// Posts one Cmd-V pair; never retries after posting or uses an AX text setter.
     pub fn insert_text(token: TargetToken, text: &str) -> Result<(), InsertionFailure> {
         let mut may_have_inserted = false;
@@ -803,7 +802,7 @@ mod platform {
             let (expected_total, expected_caret, expected_context) =
                 target.snapshot.after_insertion(text)?;
             reject_terminal(&target.process)?;
-            activate_target_if_needed(&target, &budget)?;
+            validate_target(&target, &budget)?;
             if !CGPreflightPostEventAccess() {
                 return Err(InputError::new(InputErrorCode::PermissionDenied, "macOS 尚未允許自動貼入。請喺 Privacy & Security → Device Control and Data Access 啟用 GPT-Typeless，再喺目標輸入欄重試。文字已保留。"));
             }
@@ -1574,11 +1573,12 @@ mod platform {
                 "The original application has exited; use Copy.",
             ));
         }
-        should_activate_target(
-            frontmost_pid(target, budget)?,
-            std::process::id() as i32,
-            target.process.processIdentifier(),
-        )?;
+        if frontmost_pid(target, budget)? != target.process.processIdentifier() {
+            return Err(InputError::new(
+                InputErrorCode::StaleTarget,
+                "The original app is no longer active; use Copy to choose the destination.",
+            ));
+        }
         let focused = focused_field(&target.application, budget)?;
         if *focused != *target.field || snapshot(&target.field, budget)? != target.snapshot {
             return Err(InputError::new(InputErrorCode::StaleTarget, "The original field, caret, selection, or nearby text changed; use Copy instead of replacing the new selection."));

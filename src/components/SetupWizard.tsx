@@ -3,7 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { ArrowRight, Check, ExternalLink, Mic, ShieldCheck } from "lucide-react";
 import { Dialog } from "./NativeControls";
 import { SetupDrag } from "./SetupDrag";
-import type { AppConfig, FnStatus, InsertionStatus } from "../types";
+import { transcriptionReady, validOpenAIKey, type AppConfig, type FnStatus, type InsertionStatus, type TranscriptionService } from "../types";
 
 export type SetupStep = "token" | "microphone" | "permission";
 
@@ -13,7 +13,7 @@ interface Props {
   permission: InsertionStatus | null;
   fnStatus: FnStatus | null;
   onClose: () => void;
-  onSaveToken: (token: string) => Promise<void>;
+  onSaveConnection: (service: TranscriptionService, credential?: string) => Promise<void>;
   onRequestPermission: () => Promise<void>;
   onRequestPostEvent: () => Promise<void>;
   onRefreshPermission: () => Promise<void>;
@@ -61,35 +61,52 @@ function extractToken(input: string): { token: string; reason?: "missing" | "for
 
 export function SetupWizard(props: Props) {
   const [step, setStep] = useState<SetupStep>(props.initialStep);
+  const [service, setService] = useState(props.config.transcription_service);
   const [input, setInput] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [permissionBusy, setPermissionBusy] = useState(false);
   const requestingPostEvent = useRef(false);
   const busy = saving || props.testing || permissionBusy;
+  const hasSavedCredential = transcriptionReady(props.config, service);
+  const serviceChanged = service !== props.config.transcription_service;
 
   const open = async (url: string) => {
     setError("");
     try { await openUrl(url); }
-    catch { setError("未能開啟瀏覽器，請用瀏覽器手動開啟 chatgpt.com。"); }
+    catch { setError("未能開啟瀏覽器，請手動開啟網站。"); }
   };
   const save = async () => {
-    const { token, reason } = extractToken(input);
-    if (!token) {
-      setError(reason === "format" ? "搵到 accessToken，但讀唔到內容。請重新複製整個登入資料頁，或只複製 accessToken 後面引號內嘅長字串。" : "貼上嘅內容冇 accessToken。請按「開啟登入資料」，確認同一個瀏覽器已登入 ChatGPT；如果頁面只顯示 {} 或警告，請先重新登入再刷新。");
+    if (busy) return;
+    let credential = input.trim();
+    if (!credential && !hasSavedCredential) return;
+    if (credential && service === "chatgpt") {
+      const { token, reason } = extractToken(input);
+      if (!token) {
+        setError(reason === "format" ? "搵到 accessToken，但讀唔到內容。請重新複製整個登入資料頁，或只複製 accessToken 後面引號內嘅長字串。" : "貼上嘅內容冇 accessToken。請按「開啟登入資料」，確認同一個瀏覽器已登入 ChatGPT；如果頁面只顯示 {} 或警告，請先重新登入再刷新。");
+        return;
+      }
+      if (token.startsWith("sk-")) {
+        setError("請喺連接方式揀「OpenAI API 金鑰」，再貼上金鑰。");
+        return;
+      }
+      if (/\s/.test(token)) {
+        setError("貼上嘅資料格式唔正確，請重新複製登入資料嘅全部內容。");
+        return;
+      }
+      credential = token;
+    }
+    if (credential && service === "openai" && !validOpenAIKey(credential)) {
+      setError("請貼上以 sk- 開頭嘅 OpenAI API 金鑰。");
       return;
     }
-    if (token.startsWith("sk-")) {
-      setError("呢度需要 ChatGPT 登入 Token，唔係 OpenAI API 金鑰。請按上面步驟重新複製。");
-      return;
-    }
-    if (/\s/.test(token)) {
-      setError("貼上嘅資料格式唔正確，請重新複製登入資料嘅全部內容。");
+    if (service === "gemini" && /\s/.test(credential)) {
+      setError("Gemini API 金鑰含有空格或換行，請重新複製。");
       return;
     }
     setSaving(true); setError("");
     try {
-      await props.onSaveToken(token);
+      await props.onSaveConnection(service, credential || undefined);
       setInput("");
       setStep("microphone");
     } catch {
@@ -131,28 +148,54 @@ export function SetupWizard(props: Props) {
   return <Dialog title="首次設定" className="setup-dialog" onClose={props.onClose} busy={busy}>
     <div className="setup-content">
       <div className="setup-progress" aria-label={`第 ${step === "token" ? 1 : step === "microphone" ? 2 : 3} 步，共 3 步`}>
-        <span className={`setup-step-number ${step === "token" ? "current" : ""}`}>1</span><span>ChatGPT</span><span className="setup-progress-line" /><span className={`setup-step-number ${step === "microphone" ? "current" : ""}`}>2</span><span>麥克風</span><span className="setup-progress-line" /><span className={`setup-step-number ${step === "permission" ? "current" : ""}`}>3</span><span>自動輸入</span>
+        <span className={`setup-step-number ${step === "token" ? "current" : ""}`}>1</span><span>語音辨識</span><span className="setup-progress-line" /><span className={`setup-step-number ${step === "microphone" ? "current" : ""}`}>2</span><span>麥克風</span><span className="setup-progress-line" /><span className={`setup-step-number ${step === "permission" ? "current" : ""}`}>3</span><span>自動輸入</span>
       </div>
       {step === "token" ? <>
-        <h2>先連接 ChatGPT</h2>
-        <p className="setup-intro">跟住以下步驟，就可以開始設定語音轉文字。</p>
-        <ol className="setup-steps">
+        <h2>連接語音辨識</h2>
+        <label className="field">連接方式
+          <select id="setup-transcription-service" value={service} disabled={busy} onChange={event => {
+            setService(event.target.value as TranscriptionService);
+            setInput("");
+            setError("");
+          }}>
+            <option value="openai">OpenAI API 金鑰</option>
+            <option value="gemini">Gemini API 金鑰</option>
+            <option value="chatgpt">ChatGPT 登入 Token</option>
+          </select>
+        </label>
+        {service !== "chatgpt" ? <>
+          <label className="field">{service === "openai" ? "OpenAI" : "Gemini"} API 金鑰
+            <input id={`setup-${service}-key-input`} type="password" autoComplete="off" spellCheck={false} disabled={busy}
+              value={input} placeholder={hasSavedCredential ? "已儲存，留空即可保留" : "貼上 API 金鑰"}
+              onChange={event => { setInput(event.target.value); setError(""); }} />
+          </label>
+          <button type="button" className="button" disabled={busy} onClick={() => void open(service === "openai" ? "https://platform.openai.com/api-keys" : "https://aistudio.google.com/api-keys")}>
+            {service === "openai" ? "開啟 OpenAI 金鑰頁" : "開啟 Gemini 金鑰頁"} <ExternalLink size={13} />
+          </button>
+          <p className="setup-security"><ShieldCheck size={16} />金鑰會儲存在此 Mac 嘅鑰匙圈。錄音會傳到你揀嘅服務，並計入 API 用量。</p>
+        </> : <>
+          <ol className="setup-steps">
           <li><span>1</span><div><strong>登入 ChatGPT</strong><p>喺瀏覽器登入你嘅 ChatGPT 帳戶。</p><button type="button" className="button" onClick={() => void open("https://chatgpt.com/")}>開啟 ChatGPT <ExternalLink size={13} /></button></div></li>
           <li><span>2</span><div><strong>複製登入資料</strong><p>按下面按鈕開啟登入資料頁（唔係對話頁），確認見到 accessToken，再按 ⌘A 全選、⌘C 複製。</p><button type="button" className="button" onClick={() => void open("https://chatgpt.com/api/auth/session")}>開啟登入資料 <ExternalLink size={13} /></button></div></li>
           <li><span>3</span><div><label htmlFor="setup-token-input"><strong>貼上登入資料</strong></label><p>返回呢度，按 ⌘V 貼上；亦可以直接貼上 Token。</p><input id="setup-token-input" type="password" autoComplete="off" spellCheck={false} value={input} onChange={event => { setInput(event.target.value); setError(""); }} onPaste={event => {
             const extracted = extractToken(event.clipboardData.getData("text"));
             if (extracted.token) { event.preventDefault(); setInput(extracted.token); setError(""); }
           }} placeholder="貼上 Token 或完整內容" /></div></li>
-        </ol>
-        <p className="setup-security"><ShieldCheck size={16} />登入資料如同密碼，唔好分享或截圖。App 只會儲存 Token 到呢部 Mac 嘅鑰匙圈；貼上後可複製其他文字覆蓋剪貼簿。</p>
+          </ol>
+          <p className="setup-security"><ShieldCheck size={16} />登入資料如同密碼，唔好分享或截圖。App 只會儲存 Token 到呢部 Mac 嘅鑰匙圈；貼上後可複製其他文字覆蓋剪貼簿。</p>
+        </>}
         {error && <p className="inline-error" role="alert">{error}</p>}
-        <footer><button type="button" className="button subtle" disabled={busy} onClick={props.onClose}>稍後設定</button>{props.config.chatgpt_token.trim() && <button type="button" className="button" disabled={busy} onClick={() => { setError(""); setStep("microphone"); }}>已設定，繼續</button>}<button type="button" className="button primary" disabled={busy || !input.trim()} onClick={() => void save()}>{saving ? "儲存中…" : "儲存並繼續"}<ArrowRight size={15} /></button></footer>
+        <footer>
+          <button type="button" className="button subtle" disabled={busy} onClick={props.onClose}>稍後設定</button>
+          {hasSavedCredential && !serviceChanged && <button type="button" className="button" disabled={busy} onClick={() => { setInput(""); setError(""); setStep("microphone"); }}>已設定，繼續</button>}
+          <button type="button" className="button primary" disabled={busy || (!input.trim() && !(hasSavedCredential && serviceChanged))} onClick={() => void save()}>{saving ? "儲存中…" : "儲存並繼續"}<ArrowRight size={15} /></button>
+        </footer>
       </> : step === "microphone" ? <>
         <h2>準備好講嘢</h2>
-        <p className="setup-intro">{props.config.chatgpt_token.trim() ? "Token 已儲存。" : "可稍後設定 ChatGPT Token。"}首次使用時，請允許麥克風權限。</p>
+        <p className="setup-intro">{transcriptionReady(props.config) ? "語音辨識已設定。" : "可稍後設定語音辨識。"}首次使用時，請允許麥克風權限。</p>
         <div className="setup-check"><span className="setup-check-icon"><Mic size={18} /></span><div><strong>測試麥克風</strong><p>可以先講兩秒；測試錄音只會留喺本機，唔會上載。麥克風可喺設定更改。</p><button type="button" className="button" disabled={busy} onClick={() => void props.testMicrophone(props.config.audio_device)}>{props.testing ? "測試中…" : "測試麥克風"}</button>{props.microphoneMessage && <p className={props.microphoneError ? "inline-error" : "hint"} role={props.microphoneError ? "alert" : "status"}>{props.microphoneMessage}</p>}</div></div>
         <p className="setup-next"><Mic size={15} />下一步設定自動輸入，令文字回到原來嘅輸入位置。</p>
-        <p className="hint">轉錄時錄音會傳送到 ChatGPT。Token 已儲存不代表連線已驗證；如過期或轉錄失敗，可重新設定。</p>
+        <p className="hint">正式轉錄時，錄音會傳送到你揀嘅語音辨識服務。</p>
         {error && <p className="inline-error" role="alert">{error}</p>}
         <footer><button type="button" className="button" disabled={busy} onClick={() => setStep("token")}>上一步</button><button type="button" className="button primary" disabled={busy} onClick={() => { setError(""); setStep("permission"); }}>下一步 <ArrowRight size={15} /></button></footer>
       </> : <>
@@ -165,7 +208,7 @@ export function SetupWizard(props: Props) {
         <p className="hint">呢項權限需要你喺 macOS 親自啟用；稍後設定亦可以手動複製文字。</p>
         <details>
           <summary>使用 Typeless 式 Fn 快捷鍵（可選）</summary>
-          <p className="hint">Fn 聽寫；Fn＋Shift 翻譯；Fn＋Space 提問。按一下開始，再按 Fn 完成。翻譯同提問需要另外設定 AI 服務。</p>
+          <p className="hint">Fn 聽寫；Fn＋Shift 翻譯；Fn＋Space 提問。按一下開始，再按 Fn 完成。翻譯同提問會使用你揀嘅文字處理服務。</p>
           <p className="hint">需要你喺系統設定允許「輸入監控」同控制其他 App。啟用後 Fn 可能取代 macOS 原本嘅 Fn 操作；原有快捷鍵仍然保留。</p>
           <p className="hint">部分 Logitech 鍵盤嘅 Fn 不會傳送給 macOS，可以使用全域快捷鍵。</p>
           <p className="hint">{props.fnStatus?.message || "尚未確認 Fn 快捷鍵狀態。"}</p>

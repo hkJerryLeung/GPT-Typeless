@@ -12,7 +12,8 @@ const releaseVersion = JSON.parse(fs.readFileSync(path.join(repo, "package.json"
 const ts = createRequire(path.join(repo, "package.json"))("typescript");
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const clone = value => JSON.parse(JSON.stringify(value));
-const provider = { id: "saved-profile", name: "Gemini", kind: "gemini", base_url: "https://example.invalid/v1beta", model: "fixture-model", polish_model: "", has_key: true };
+const provider = { id: "saved-profile", name: "Gemini", kind: "gemini", base_url: "https://example.invalid/v1beta", model: "fixture-model", polish_model: "", speech_model: "", has_key: true };
+const officialGemini = { ...provider, base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.8-flash" };
 const syntheticConfig = { chatgpt_token: "synthetic-token", oai_client_build_number: "keep-build", oai_client_version: "keep-version", oai_device_id: "keep-device", hotkey: "Cmd+Shift+R", recording_format: "wav", audio_device: "Built-in Microphone", app_rules: [], providers: [] };
 
 function fixture(options = {}, entry = "App") {
@@ -77,7 +78,7 @@ function fixture(options = {}, entry = "App") {
     if (command === "cancel_recording") { if (options.cancelGate) await options.cancelGate.promise; if (options.cancelFailure) throw new Error("mock cancel failure"); recording = false; return; }
     if (command === "complete_dictation") {
       if (options.transcriptionGate) await options.transcriptionGate.promise;
-      if (options.transcriptionFailure) throw new Error("mock processing failure");
+      if (options.transcriptionFailure) throw new Error(typeof options.transcriptionFailure === "string" ? options.transcriptionFailure : "mock processing failure");
       time += 3000; return { text: options.empty ? "  " : "測試轉錄", raw_text: "辨識原文", inserted: false, app_name: "TextEdit", mode: args.mode, ...options.result };
     }
     if (command === "test_microphone") { if (options.microphoneGate) await options.microphoneGate.promise; if (options.microphoneFailure) throw new Error("mock no microphone input"); return "收到 2.0 秒音訊，沒有上傳。"; }
@@ -95,11 +96,36 @@ function fixture(options = {}, entry = "App") {
     if (command === "set_config") {
       if (options.saveGate) await options.saveGate.promise;
       if (options.saveFailure) throw new Error("mock save failure");
-      Object.assign(config, clone(args.config));
+      const { openai_api_key: openAIKey, has_openai_key: _keyStatus, ...saved } = clone(args.config);
+      Object.assign(config, saved);
+      if (typeof openAIKey === "string") config.has_openai_key = !!openAIKey;
       config.providers = config.providers.map(p => { const next = { ...p, has_key: p.has_key || !!p.api_key }; delete next.api_key; return next; });
       return;
     }
     if (command === "test_provider") return "模擬測試完成";
+    if (command === "get_model_prices") return {
+      openai: {
+        "gpt-transcribe": { per_minute: 0.0045, approximate: false },
+        "whisper-1": { per_minute: 0.006, approximate: false },
+        "gpt-6.2-sol": { input: 2, output: 10, audio: null, long_context: 272000 },
+        "gpt-5.4-mini": { input: 0.75, output: 4.5, audio: null, long_context: null },
+      },
+      gemini: {
+        "gemini-3.5-transcribe": { per_minute: 0.005, approximate: true },
+        "gemini-3.8-flash": { input: 0.75, output: 3.75, audio: null, long_context: null },
+        "gemini-4-hydrogen": { input: 1.5, output: 7.5, audio: null, long_context: null },
+      },
+    };
+    if (command === "get_api_usage") {
+      if (options.usageFailure) throw new Error("fixture read failure");
+      return clone(options.usage ?? { rows: [], total_usd: 0, unpriced_requests: 0, unsaved: false });
+    }
+    if (command === "load_provider_models") {
+      if (options.catalogFailure) throw new Error("mock catalog unavailable");
+      return args.provider.kind === "openai"
+        ? { text: ["gpt-6.2-sol", "gpt-5.4-mini", "gpt-future-model"], speech: ["gpt-transcribe", "whisper-1"] }
+        : { text: ["gemini-4-hydrogen"], speech: ["gemini-3.5-transcribe", "gemini-4-hydrogen"] };
+    }
     if (command === "clear_provider_key") { config.providers = config.providers.map(p => p.id === args.id ? { ...p, has_key: false } : p); return; }
     if (command === "delete_history_item") { const index = history.findIndex(item => item.id === args.id); if (index >= 0) history.splice(index, 1); return; }
     if (command === "clear_all_history") { history.length = 0; return; }
@@ -188,7 +214,7 @@ function fixture(options = {}, entry = "App") {
   }
   const text = node => node == null || typeof node === "boolean" ? "" : typeof node !== "object" ? String(node) : Array.isArray(node) ? node.map(text).join("") : text(node.rendered ?? node.props?.children);
   const find = predicate => { const node = nodes(tree).find(predicate); assert.ok(node, "Expected UI element exists"); return node; };
-  const byId = id => find(node => node.props?.id === id);
+  const byId = id => find(node => typeof node.type === "string" && node.props?.id === id);
   const byLabel = label => find(node => node.props?.["aria-label"] === label && typeof node.type === "string");
   const button = label => { const matches = nodes(tree).filter(node => node.type === "button" && text(node).trim() === label); assert.ok(matches.length, "Expected button: " + label); return matches.at(-1); };
   const classNode = name => find(node => typeof node.type === "string" && node.props?.className?.split(" ").includes(name));
@@ -311,6 +337,38 @@ const tests = [
       }
       assert.equal(s.count("set_config"), 0);
     }
+  }],
+  ["first-run OpenAI setup enables recording and AI with a single hidden key", async () => {
+    const screen = fixture({ config: { chatgpt_token: "" } });
+    await screen.drain();
+    change(screen.byId("setup-transcription-service"), "openai");
+    await screen.drain();
+    assert.equal(screen.byId("setup-openai-key-input").props.type, "password");
+    const key = "sk-proj-test";
+    change(screen.byId("setup-openai-key-input"), `  ${key}  `);
+    await screen.drain();
+    click(setupButton(screen, "開啟 OpenAI 金鑰頁"));
+    await screen.drain();
+    assert.deepEqual(screen.opened, ["https://platform.openai.com/api-keys"]);
+    click(setupButton(screen, "儲存並繼續"));
+    await screen.drain();
+    assert.equal(screen.calls.find(call => call.command === "set_config").args.config.openai_api_key, key);
+    assert.equal(screen.config.chatgpt_token, "");
+    assert.equal(screen.config.transcription_service, "openai");
+    assert.equal(screen.config.active_provider_id, "openai-direct");
+    assert.equal(screen.config.has_openai_key, true);
+    assert.ok(!Object.hasOwn(screen.config, "openai_api_key"));
+    click(setupButton(screen, "下一步"));
+    await screen.drain();
+    click(setupButton(screen, "稍後設定"));
+    await screen.drain();
+    await cycle(screen);
+    assert.equal(screen.count("start_recording"), 1);
+    assert.equal(screen.count("complete_dictation"), 1);
+    const restarted = fixture({ config: screen.config });
+    await restarted.drain();
+    assert.ok(!setupDialog(restarted));
+    assert.doesNotMatch(restarted.text(), /尚未設定/);
   }],
   ["first-run setup can be deferred, closed, and reopened from the homepage", async () => {
     const s = fixture({ config: { chatgpt_token: "" } }); await s.drain();
@@ -759,14 +817,29 @@ const tests = [
     gate.resolve(); await s.drain(); assert.equal(s.count("stop_recording"), 0); assert.match(s.text(), /錄音仍在繼續/);
     record(s); await s.drain(); assert.equal(s.count("complete_dictation"), 1);
   }],
-  ["ask answers appear as answer cards without automatic clipboard copying", async () => {
-    const s = fixture(); await s.drain(); click(s.nodes().find(n => n.type === "button" && s.nodeText(n).includes("問 AI用聲音"))); await s.drain(); await cycle(s); assert.ok(s.classNode("answer-card")); assert.equal(s.count("show_main_window"), 1); assert.equal(s.count("copy_to_clipboard"), 0); assert.equal(s.calls.find(c => c.command === "complete_dictation").args.mode, "ask");
+  ["ask answers stay available without raising the main window or copying", async () => {
+    const s = fixture(); await s.drain(); click(s.nodes().find(n => n.type === "button" && s.nodeText(n).includes("問 AI用聲音"))); await s.drain();
+    hotkey(s, true); await s.drain(); hotkey(s, false); await s.drain();
+    assert.ok(s.classNode("answer-card")); assert.equal(s.count("show_main_window"), 0); assert.equal(s.count("copy_to_clipboard"), 0); assert.equal(s.calls.find(c => c.command === "complete_dictation").args.mode, "ask");
   }],
-  ["errors and insertion warnings reveal the result without copying it", async () => {
+  ["errors and insertion warnings stay available without raising the main window or copying", async () => {
     for (const options of [{ transcriptionFailure: true }, { result: { warning: "保留文字，請檢查" } }]) {
       const s = fixture(options); await s.drain(); await cycle(s);
-      assert.equal(s.count("show_main_window"), 1); assert.equal(s.count("copy_to_clipboard"), 0);
+      assert.match(s.text(), options.transcriptionFailure ? /mock processing failure/ : /保留文字，請檢查/);
+      assert.equal(s.count("show_main_window"), 0); assert.equal(s.count("copy_to_clipboard"), 0);
     }
+  }],
+  ["an expired ChatGPT web token offers manual recovery without changing the provider", async () => {
+    const s = fixture({ transcriptionFailure: "ChatGPT Token 已失效（401），請重新登入 ChatGPT 並更新 Token" });
+    await s.drain(); await cycle(s);
+    assert.equal(s.count("show_main_window"), 0);
+    click(s.button("改用 API 金鑰")); await s.drain();
+    assert.ok(s.button("全用 ChatGPT"));
+    assert.equal(s.count("set_config"), 0);
+    click(s.button("取消")); await s.drain();
+    click(s.button("更新 Token")); await s.drain();
+    assert.equal(s.byId("setup-transcription-service").props.value, "chatgpt");
+    assert.equal(s.count("set_config"), 0);
   }],
   ["empty or failed dictation never fabricates text or copies output", async () => {
     for (const options of [{ empty: true }, { transcriptionFailure: true }]) { const s = fixture(options, "hook"); await s.drain(); s.hook().recordClick(); await s.drain(); s.hook().recordClick(); await s.drain(); assert.equal(s.hook().status, "error"); assert.equal(s.hookResult(), undefined); assert.equal(s.count("copy_to_clipboard"), 0); assert.equal(s.hook().recordDisabled, false); }
@@ -787,11 +860,144 @@ const tests = [
     const rule = { id: "rule", app_name: "Mail", tone: "formal", instructions: "Keep names" };
     const s = fixture({ config: { providers: [provider], active_provider_id: provider.id, app_rules: [rule], custom_instructions: "Keep dialect", language_variant: "zh-Hant-HK", future_backend_field: "preserve" } }); await s.drain(); await settings(s, "AI 服務"); change(s.byId("token-input"), "  bEaReR  synthetic-new  \n"); await s.drain(); click(s.classNode("modal-save-btn")); await s.drain(); const saved = s.calls.find(c => c.command === "set_config").args.config; assert.equal(saved.chatgpt_token, "synthetic-new"); assert.equal(saved.oai_client_version, "keep-version"); assert.equal(saved.future_backend_field, "preserve"); assert.deepEqual(clone(saved.app_rules), [rule]); assert.equal(saved.providers[0].api_key, ""); assert.equal(saved.providers[0].has_key, true); assert.equal(saved.recording_format, "wav"); assert.ok(s.text().includes("v" + releaseVersion));
   }],
+  ["OpenAI speech settings keep existing services and support replacing or removing the key", async () => {
+    const screen = fixture({ config: { providers: [provider], active_provider_id: provider.id } });
+    await screen.drain();
+    await settings(screen, "AI 服務");
+    change(screen.byId("transcription-service"), "openai-direct");
+    await screen.drain();
+    change(screen.byId("openai-key-input"), "invalid-session-token");
+    await screen.drain();
+    click(screen.classNode("modal-save-btn"));
+    await screen.drain();
+    assert.equal(screen.count("set_config"), 0);
+    assert.match(screen.text(), /sk- 開頭/);
+    change(screen.byId("openai-key-input"), "sk-test-audio");
+    await screen.drain();
+    click(screen.classNode("modal-save-btn"));
+    await screen.drain();
+    assert.equal(screen.config.transcription_service, "openai");
+    assert.equal(screen.config.chatgpt_token, "synthetic-token");
+    assert.equal(screen.config.active_provider_id, provider.id);
+    await settings(screen, "AI 服務");
+    assert.equal(screen.byId("openai-key-input").props.value, "");
+    assert.equal(screen.byId("openai-key-input").props.placeholder, "已儲存，留空即可保留");
+    click(screen.button("儲存時移除金鑰"));
+    await screen.drain();
+    click(screen.button("取消移除金鑰"));
+    await screen.drain();
+    assert.equal(screen.config.has_openai_key, true);
+    click(screen.button("儲存時移除金鑰"));
+    await screen.drain();
+    change(screen.byId("transcription-service"), "chatgpt");
+    await screen.drain();
+    click(screen.classNode("modal-save-btn"));
+    await screen.drain();
+    assert.equal(screen.config.transcription_service, "chatgpt");
+    assert.equal(screen.config.has_openai_key, false);
+    assert.equal(screen.config.chatgpt_token, "synthetic-token");
+    assert.equal(screen.config.active_provider_id, provider.id);
+  }],
   ["blank saved provider key preserves has_key; clearing requires explicit command", async () => {
     const s = fixture({ config: { providers: [provider], active_provider_id: provider.id } }); await s.drain(); await settings(s, "AI 服務"); assert.equal(s.count("clear_provider_key"), 0); assert.equal(s.count("test_provider"), 0); const key = s.nodes().find(n => n.type === "input" && n.props.placeholder === "已儲存，留空即可保留"); assert.equal(key.props.value, ""); click(s.button("立即移除金鑰")); await s.drain(); assert.equal(s.count("clear_provider_key"), 1); assert.equal(s.calls.find(c => c.command === "clear_provider_key").args.id, provider.id); assert.ok(s.nodes().some(n => n.type === "input" && n.props.placeholder === "輸入 API 金鑰"));
   }],
-  ["AI profiles save without tests, including Gemini key and selected provider", async () => {
-    const s = fixture(); await s.drain(); await settings(s, "AI 服務"); click(s.byId("add-provider")); await s.drain(); const apiKey = s.nodes().find(n => n.type === "input" && n.props.placeholder === "輸入 API 金鑰"); change(apiKey, "synthetic-api-key"); await s.drain(); change(s.byId("active-provider"), "fixture-uuid-1"); await s.drain(); click(s.classNode("modal-save-btn")); await s.drain(); assert.equal(s.count("test_provider"), 0); const saved = s.calls.find(c => c.command === "set_config").args.config; assert.equal(saved.active_provider_id, "fixture-uuid-1"); assert.equal(saved.providers[0].kind, "gemini"); assert.equal(saved.providers[0].api_key, "synthetic-api-key"); await settings(s, "AI 服務"); assert.ok(s.nodes().some(n => n.type === "input" && n.props.placeholder === "已儲存，留空即可保留" && n.props.value === ""));
+  ["Gemini can be set up with one key for speech and text, without a ChatGPT token", async () => {
+    const s = fixture({ config: { chatgpt_token: "" } }); await s.drain();
+    change(s.byId("setup-transcription-service"), "gemini"); await s.drain();
+    change(s.byId("setup-gemini-key-input"), "synthetic-api-key"); await s.drain();
+    click(setupButton(s, "儲存並繼續")); await s.drain();
+    const saved = s.calls.find(call => call.command === "set_config").args.config;
+    assert.equal(saved.transcription_service, "gemini");
+    assert.equal(saved.transcription_provider_id, "gemini-direct");
+    assert.equal(saved.active_provider_id, saved.transcription_provider_id);
+    assert.equal(saved.providers[0].api_key, "synthetic-api-key");
+    assert.equal(s.config.providers[0].has_key, true);
+    assert.equal(s.config.providers[0].api_key, undefined);
+    assert.equal(s.count("test_provider"), 0);
+    click(setupButton(s, "下一步")); await s.drain();
+    await finishPermission(s);
+    record(s); await s.drain();
+    assert.equal(s.count("start_recording"), 1);
+  }],
+  ["one-click Gemini reuses an existing Keychain profile and updates dropdowns only on request", async () => {
+    const s = fixture({ config: { providers: [officialGemini], active_provider_id: officialGemini.id } });
+    await s.drain(); await settings(s, "AI 服務");
+    click(s.button("全用 Gemini")); await s.drain();
+    const speech = `speech-model-${officialGemini.id}`, text = `text-model-${officialGemini.id}`;
+    assert.equal(s.count("load_provider_models"), 0);
+    assert.equal(s.byId(text).props.value, "gemini-3.8-flash");
+    assert.match(s.nodeText(s.byId(speech)), /約 US\$0\.005\/分鐘/);
+    assert.match(s.nodeText(s.byId(text)), /US\$0\.75 入 \/ \$3\.75 出/);
+    click(s.button("載入最新模型")); await s.drain();
+    const request = s.calls.find(call => call.command === "load_provider_models").args.provider;
+    assert.equal(request.id, officialGemini.id);
+    assert.equal(request.api_key, "");
+    assert.equal(s.byId(text).props.value, "gemini-3.8-flash");
+    assert.ok(s.nodes(s.byId(text)).some(node => node.type === "option" && node.props.value === "gemini-4-hydrogen"));
+    const polish = s.byId(`polish-model-${officialGemini.id}`);
+    assert.match(s.nodeText(polish), /gemini-4-hydrogen · US\$1\.50 入 \/ \$7\.50 出/);
+    assert.equal(s.count("set_config"), 0);
+    change(s.byId(speech), "gemini-4-hydrogen"); await s.drain();
+    change(s.byId(text), "gemini-4-hydrogen"); await s.drain();
+    click(s.classNode("modal-save-btn")); await s.drain();
+    assert.equal(s.config.transcription_provider_id, officialGemini.id);
+    assert.equal(s.config.active_provider_id, officialGemini.id);
+    assert.equal(s.config.providers.length, 1);
+    assert.equal(s.config.providers[0].speech_model, "gemini-4-hydrogen");
+    assert.equal(s.config.providers[0].model, "gemini-4-hydrogen");
+    assert.equal(s.config.providers[0].has_key, true);
+    assert.equal(s.count("test_provider"), 0);
+  }],
+  ["API usage navigates, shows estimated totals and retries a failed read", async () => {
+    const options = {
+      usageFailure: true,
+      usage: { total_usd: 0.125, unpriced_requests: 1, unsaved: false, rows: [
+        { provider: "openai", model: "gpt-transcribe", requests: 4, unpriced_requests: 0, estimated_usd: 0.125 },
+        { provider: "gemini", model: "gemini-future-model", requests: 1, unpriced_requests: 1, estimated_usd: 0 },
+      ] },
+    };
+    const s = fixture(options); await s.drain();
+    assert.equal(s.count("get_api_usage"), 0);
+    await navigate(s, "用量與費用");
+    assert.match(s.text(), /未能讀取用量記錄/);
+    options.usageFailure = false;
+    click(s.button("重試")); await s.drain();
+    assert.match(s.text(), /US\$0\.125/);
+    assert.match(s.text(), /gpt-transcribe/);
+    assert.match(s.text(), /gemini-future-model/);
+    assert.match(s.text(), /另有 1 次請求未能估算/);
+    await navigate(s, "首頁");
+    options.usage = undefined;
+    await navigate(s, "用量與費用");
+    assert.match(s.text(), /US\$0\.00/);
+    assert.match(s.text(), /用 API 金鑰完成請求/);
+  }],
+  ["OpenAI model refresh accepts a draft key and errors leave model selections intact", async () => {
+    const options = { catalogFailure: true };
+    const s = fixture(options); await s.drain(); await settings(s, "AI 服務");
+    click(s.button("全用 ChatGPT")); await s.drain();
+    assert.equal(s.button("載入最新模型").props.disabled, true);
+    change(s.byId("openai-key-input"), "sk-fixture-model-test"); await s.drain();
+    click(s.button("載入最新模型")); await s.drain();
+    assert.match(s.text(), /mock catalog unavailable/);
+    assert.equal(s.byId("text-model-openai-direct").props.value, "gpt-5.4-mini");
+    assert.equal(s.count("set_config"), 0);
+    options.catalogFailure = false;
+    click(s.button("載入最新模型")); await s.drain();
+    assert.equal(s.calls.filter(call => call.command === "load_provider_models").at(-1).args.provider.api_key, "sk-fixture-model-test");
+    change(s.byId("speech-model-openai-direct"), "whisper-1"); await s.drain();
+    change(s.byId("text-model-openai-direct"), "gpt-6.2-sol"); await s.drain();
+    click(s.classNode("modal-save-btn")); await s.drain();
+    assert.equal(s.config.transcription_provider_id, "openai-direct");
+    assert.equal(s.config.active_provider_id, "openai-direct");
+    assert.equal(s.config.providers[0].speech_model, "whisper-1");
+    assert.equal(s.config.providers[0].model, "gpt-6.2-sol");
+    assert.equal(s.config.has_openai_key, true);
+    await settings(s, "AI 服務");
+    assert.equal(s.byId("openai-key-input").props.value, "");
+    assert.ok(s.nodes(s.byId("speech-model-openai-direct")).some(node => node.type === "option" && node.props.value === "gpt-transcribe"));
+    assert.match(s.nodeText(s.byId("text-model-openai-direct")), /gpt-6\.2-sol · US\$2\.00 入 \/ \$10\.00 出/);
+    assert.match(s.nodeText(s.byId("text-model-openai-direct")), /gpt-future-model · 未有單價/);
   }],
   ["AI connection test runs only on the explicit test button", async () => {
     const s = fixture({ config: { providers: [provider] } }); await s.drain(); await settings(s, "AI 服務"); assert.equal(s.count("test_provider"), 0); click(s.button("測試連線（發送請求）")); await s.drain(); assert.equal(s.count("test_provider"), 1); assert.equal(s.calls.find(c => c.command === "test_provider").args.provider.api_key, ""); assert.match(s.text(), /模擬測試完成/);
@@ -801,7 +1007,7 @@ const tests = [
     const s = fixture({ config: { providers: [legacy], active_provider_id: provider.id } });
     await s.drain(); await settings(s, "AI 服務");
     assert.equal(s.byLabel("Gemini 潤飾模型").props.value, "");
-    change(s.byLabel("Gemini 一般模型"), " renamed-general ");
+    change(s.nodes().find(node => node.type === "input" && node.props.placeholder === "輸入供應商提供的模型 ID"), " renamed-general ");
     await s.drain(); click(s.classNode("modal-save-btn")); await s.drain();
     const saved = s.calls.find(c => c.command === "set_config").args.config.providers[0];
     assert.equal(saved.model, "renamed-general"); assert.equal(saved.polish_model, "");
@@ -828,14 +1034,14 @@ const tests = [
     click(s.classNode("modal-save-btn")); await s.drain();
     assert.equal(s.calls.filter(c => c.command === "set_config").at(-1).args.config.providers[0].polish_model, "");
   }],
-  ["new Gemini profiles offer Lite polish and switching service clears that preset", async () => {
+  ["new Gemini profiles retain Lite polish and switching to ChatGPT uses its own models", async () => {
     const s = fixture(); await s.drain(); await settings(s, "AI 服務");
-    click(s.byId("add-provider")); await s.drain();
-    assert.equal(s.byLabel("Gemini 一般模型").props.value, "gemini-3.8-flash");
+    click(s.button("全用 Gemini")); await s.drain();
+    assert.equal(s.byId("text-model-gemini-direct").props.value, "gemini-3.8-flash");
     assert.equal(s.byLabel("Gemini 潤飾模型").props.value, "gemini-3.5-flash-lite");
-    change(s.nodes().find(n => n.type === "select" && n.props.value === "gemini"), "openai");
-    await s.drain();
-    assert.equal(s.byLabel("OpenAI 潤飾模型").props.value, "");
+    click(s.button("全用 ChatGPT")); await s.drain();
+    assert.equal(s.byLabel("ChatGPT 潤飾模型").props.value, "");
+    assert.equal(s.byId("text-model-openai-direct").props.value, "gpt-5.4-mini");
     assert.equal(s.count("test_provider"), 0); assert.equal(s.count("set_config"), 0);
   }],
   ["saving failure keeps the settings draft and does not change live config", async () => {
@@ -1021,22 +1227,27 @@ const tests = [
     assert.equal(s.count("request_input_monitoring"), 1, "Rechecking must not request permissions");
     await finishPermission(s);
   }],
-  ["Gemini web search defaults off and persists only after an explicit user toggle", async () => {
-    const s = fixture({ config: { providers: [provider], active_provider_id: provider.id } }); await s.drain(); click(s.nodes().find(n => n.type === "button" && s.nodeText(n).includes("問 AI用聲音"))); await s.drain(); const toggle = s.byLabel("網上搜尋（Gemini）"); assert.equal(toggle.props["aria-checked"], false); assert.equal(toggle.props.disabled, false); assert.equal(s.count("set_config"), 0); click(toggle); await s.drain(); assert.equal(s.calls.find(c => c.command === "set_config").args.config.web_search_enabled, true); assert.equal(s.byLabel("網上搜尋（Gemini）").props["aria-checked"], true); assert.equal(s.count("test_provider"), 0); assert.equal(s.count("process_text"), 0); assert.equal(s.count("complete_dictation"), 0); assert.equal(s.count("start_recording"), 0); assert.equal(s.opened.length, 0);
+  ["Gemini and OpenAI web search default off and persist only after an explicit toggle", async () => {
+    for (const config of [
+      { providers: [provider], active_provider_id: provider.id },
+      { has_openai_key: true, active_provider_id: "openai-direct" },
+    ]) {
+      const s = fixture({ config }); await s.drain(); click(s.nodes().find(n => n.type === "button" && s.nodeText(n).includes("問 AI用聲音"))); await s.drain(); const toggle = s.byLabel("網上搜尋"); assert.equal(toggle.props["aria-checked"], false); assert.equal(toggle.props.disabled, false); assert.equal(s.count("set_config"), 0); click(toggle); await s.drain(); assert.equal(s.calls.find(c => c.command === "set_config").args.config.web_search_enabled, true); assert.equal(s.byLabel("網上搜尋").props["aria-checked"], true); assert.equal(s.count("test_provider"), 0); assert.equal(s.count("process_text"), 0); assert.equal(s.count("complete_dictation"), 0); assert.equal(s.count("start_recording"), 0); assert.equal(s.opened.length, 0);
+    }
   }],
-  ["search control explains unavailable providers and cannot opt in without configured Gemini", async () => {
+  ["search control explains when a supported provider is unavailable", async () => {
     for (const config of [{}, { providers: [{ ...provider, kind: "openai" }], active_provider_id: provider.id }, { providers: [{ ...provider, has_key: false }], active_provider_id: provider.id }]) {
-      const s = fixture({ config }); await s.drain(); await settings(s, "AI 服務"); const toggle = s.byLabel("網上搜尋（Gemini）"); assert.equal(toggle.props.disabled, true); click(toggle); await s.drain(); assert.equal(s.count("set_config"), 0); assert.match(s.text(), /需要選取已設定模型與金鑰的 Gemini/);
+      const s = fixture({ config }); await s.drain(); await settings(s, "AI 服務"); const toggle = s.byLabel("網上搜尋"); assert.equal(toggle.props.disabled, true); click(toggle); await s.drain(); assert.equal(s.count("set_config"), 0); assert.match(s.text(), /請先設定 ChatGPT 或 Gemini 文字服務/);
     }
   }],
   ["switching away from Gemini clears search and switching back does not re-enable it", async () => {
-    const other = { ...provider, id: "other-profile", kind: "openai", name: "OpenAI" }, s = fixture({ config: { providers: [provider, other], active_provider_id: provider.id, web_search_enabled: true } }); await s.drain(); await settings(s, "AI 服務"); change(s.byId("active-provider"), other.id); await s.drain(); assert.equal(s.byLabel("網上搜尋（Gemini）").props["aria-checked"], false); assert.equal(s.byLabel("網上搜尋（Gemini）").props.disabled, true); change(s.byId("active-provider"), provider.id); await s.drain(); assert.equal(s.byLabel("網上搜尋（Gemini）").props["aria-checked"], false); click(s.classNode("modal-save-btn")); await s.drain(); assert.equal(s.calls.find(c => c.command === "set_config").args.config.web_search_enabled, false); assert.equal(s.config.chatgpt_token, "synthetic-token"); assert.equal(s.count("test_provider"), 0);
+    const other = { ...provider, id: "other-profile", kind: "openai", name: "OpenAI" }, s = fixture({ config: { providers: [provider, other], active_provider_id: provider.id, web_search_enabled: true } }); await s.drain(); await settings(s, "AI 服務"); change(s.byId("active-provider"), other.id); await s.drain(); assert.equal(s.byLabel("網上搜尋").props["aria-checked"], false); assert.equal(s.byLabel("網上搜尋").props.disabled, true); change(s.byId("active-provider"), provider.id); await s.drain(); assert.equal(s.byLabel("網上搜尋").props["aria-checked"], false); click(s.classNode("modal-save-btn")); await s.drain(); assert.equal(s.calls.find(c => c.command === "set_config").args.config.web_search_enabled, false); assert.equal(s.config.chatgpt_token, "synthetic-token"); assert.equal(s.count("test_provider"), 0);
   }],
   ["changing the active provider kind clears search before saving", async () => {
-    const s = fixture({ config: { providers: [provider], active_provider_id: provider.id, web_search_enabled: true } }); await s.drain(); await settings(s, "AI 服務"); const service = s.nodes().find(n => n.type === "select" && n.props.value === "gemini"); change(service, "anthropic"); await s.drain(); assert.equal(s.byLabel("網上搜尋（Gemini）").props["aria-checked"], false); assert.equal(s.byLabel("網上搜尋（Gemini）").props.disabled, true); const model = s.nodes().find(n => n.type === "input" && n.props.placeholder === "輸入供應商提供的模型 ID"); change(model, "fixture-model"); await s.drain(); click(s.classNode("modal-save-btn")); await s.drain(); const saved = s.calls.find(c => c.command === "set_config").args.config; assert.equal(saved.web_search_enabled, false); assert.equal(saved.providers[0].kind, "anthropic"); assert.equal(saved.providers[0].api_key, ""); assert.equal(saved.providers[0].has_key, true);
+    const s = fixture({ config: { providers: [provider], active_provider_id: provider.id, web_search_enabled: true } }); await s.drain(); await settings(s, "AI 服務"); const service = s.nodes().find(n => n.type === "select" && n.props.value === "gemini"); change(service, "anthropic"); await s.drain(); assert.equal(s.byLabel("網上搜尋").props["aria-checked"], false); assert.equal(s.byLabel("網上搜尋").props.disabled, true); const model = s.nodes().find(n => n.type === "input" && n.props.placeholder === "輸入供應商提供的模型 ID"); change(model, "fixture-model"); await s.drain(); click(s.classNode("modal-save-btn")); await s.drain(); const saved = s.calls.find(c => c.command === "set_config").args.config; assert.equal(saved.web_search_enabled, false); assert.equal(saved.providers[0].kind, "anthropic"); assert.equal(saved.providers[0].api_key, ""); assert.equal(saved.providers[0].has_key, true);
   }],
   ["canceling search settings discards the opt-in and never calls AI", async () => {
-    const s = fixture({ config: { providers: [provider], active_provider_id: provider.id, web_search_enabled: false } }); await s.drain(); await settings(s, "AI 服務"); click(s.byLabel("網上搜尋（Gemini）")); await s.drain(); click(s.button("取消")); await s.drain(); assert.equal(s.config.web_search_enabled, false); assert.equal(s.count("set_config"), 0); assert.equal(s.count("test_provider"), 0); assert.equal(s.count("complete_dictation"), 0);
+    const s = fixture({ config: { providers: [provider], active_provider_id: provider.id, web_search_enabled: false } }); await s.drain(); await settings(s, "AI 服務"); click(s.byLabel("網上搜尋")); await s.drain(); click(s.button("取消")); await s.drain(); assert.equal(s.config.web_search_enabled, false); assert.equal(s.count("set_config"), 0); assert.equal(s.count("test_provider"), 0); assert.equal(s.count("complete_dictation"), 0);
   }],
   ["grounded answer URLs remain inert until clicked and arbitrary HTML stays text", async () => {
     const text = '<img src=x onerror="alert(1)"> javascript:alert(1)\n來源：https://example.invalid/report?q=1&x=2。\nhttps://name:secret@example.invalid/private\ndata:text/html,<script>alert(1)</script>';
