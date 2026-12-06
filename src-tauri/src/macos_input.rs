@@ -34,6 +34,8 @@
 //! 15 minute session TTL, 16,384 UTF-16 units per selection/output, and only the
 //! selection plus 64 UTF-16 units of context on each side are read via
 //! AXStringForRange, or same-range AXAttributedStringForRange if unavailable.
+//! When a rich editor reports paragraph separators that its string ranges
+//! omit, use the field's text-marker length to bound the same context.
 //! No AXValue/full-document text reads. Each AX IPC has a 150 ms timeout;
 //! preflight and paste confirmation each have a 1.5 second budget.
 //! Activation confirmation waits at most 250 ms plus one bounded AX query within
@@ -185,6 +187,14 @@ impl TextRange {
             len: end - start,
         }
     }
+
+    fn context_with_readable_end(self, total: usize, readable_end: usize) -> Option<Self> {
+        let requested = self.context(total);
+        if readable_end >= requested.start + requested.len || readable_end < self.start + self.len {
+            return None;
+        }
+        Some(self.context(readable_end))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -306,7 +316,7 @@ fn clipboard_access_allowed(behavior: isize) -> bool {
     behavior != 3 // NSPasteboardAccessBehaviorAlwaysDeny; Default/Ask may prompt.
 }
 
-fn attributed_range_fallback(status: i32) -> bool {
+fn unavailable_text_attribute(status: i32) -> bool {
     // NoValue, AttributeUnsupported, ParameterizedAttributeUnsupported only.
     matches!(status, -25212 | -25205 | -25213)
 }
@@ -368,7 +378,7 @@ mod platform {
     };
     use objc2_application_services::{
         kAXTrustedCheckOptionPrompt, AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions,
-        AXUIElement, AXValue, AXValueType,
+        AXTextMarkerRange, AXUIElement, AXValue, AXValueType,
     };
     use objc2_core_foundation::{
         CFArray, CFAttributedString, CFBoolean, CFDictionary, CFNumber, CFRange, CFRetained,
@@ -1048,9 +1058,9 @@ mod platform {
                 return Err(InputError::new(InputErrorCode::VerificationFailed, "Focus changed after native paste. Check the original field before using Copy; do not automatically retry."));
             }
             let verified: Result<bool, InputError> = (|| {
-                let after = snapshot(&target.field, &budget)?;
-                if after.total != total
-                    || after.selection
+                let (actual_total, actual_selection) = current_selection(&target.field, &budget)?;
+                if actual_total != total
+                    || actual_selection
                         != (TextRange {
                             start: caret,
                             len: 0,
@@ -1065,7 +1075,8 @@ mod platform {
                         len: context.len(),
                     },
                     &budget,
-                )? == context)
+                )?
+                .is_some_and(|units| units == context))
             })();
             match verified {
                 Ok(true) => return Ok(()),
@@ -1285,12 +1296,37 @@ mod platform {
         Ok(range)
     }
 
+    fn parameterized_attribute(
+        field: &AXUIElement,
+        name: &'static str,
+        parameter: &CFType,
+        operation: &'static str,
+        budget: &Budget,
+    ) -> Result<Option<CFRetained<CFType>>, InputError> {
+        budget.check()?;
+        let mut result = std::ptr::null();
+        // SAFETY: Copy returns an owned CF object into an initialized output.
+        let status = unsafe {
+            field.copy_parameterized_attribute_value(
+                &CFString::from_static_str(name),
+                parameter,
+                NonNull::from(&mut result),
+            )
+        };
+        let result = NonNull::new(result.cast_mut())
+            .map(|value| unsafe { CFRetained::from_raw(value) });
+        if unavailable_text_attribute(status.0) {
+            return Ok(None);
+        }
+        ax_result(status, operation)?;
+        Ok(result)
+    }
+
     fn read_text_range(
         field: &AXUIElement,
         range: TextRange,
         budget: &Budget,
-    ) -> Result<Vec<u16>, InputError> {
-        budget.check()?;
+    ) -> Result<Option<Vec<u16>>, InputError> {
         if range.len > MAX_TEXT_UNITS + 2 * CONTEXT_UNITS {
             return Err(InputError::new(
                 InputErrorCode::TooLarge,
@@ -1298,7 +1334,7 @@ mod platform {
             ));
         }
         if range.len == 0 {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let mut native = CFRange {
             location: range.start as isize,
@@ -1313,52 +1349,31 @@ mod platform {
                         "Cannot encode the original caret range; use Copy.",
                     )
                 })?;
-        let mut result = std::ptr::null();
-        // SAFETY: both endpoints take the SAME bounded CFRange AXValue and
-        // return a +1 CF object. Neither reads the whole field's AXValue.
-        let status = unsafe {
-            field.copy_parameterized_attribute_value(
-                &CFString::from_static_str("AXStringForRange"),
+        let string = if let Some(value) = parameterized_attribute(
+            field,
+            "AXStringForRange",
+            parameter.as_ref(),
+            "read bounded caret context",
+            budget,
+        )? {
+            typed::<CFString>(value)?
+        } else {
+            let Some(value) = parameterized_attribute(
+                field,
+                "AXAttributedStringForRange",
                 parameter.as_ref(),
-                NonNull::from(&mut result),
-            )
-        };
-        let string = if attributed_range_fallback(status.0) {
-            // Release any unexpected result accompanying an error before retry.
-            if let Some(value) = NonNull::new(result.cast_mut()) {
-                drop(unsafe { CFRetained::from_raw(value) });
-            }
-            result = std::ptr::null();
-            budget.check()?;
-            ax_result(
-                unsafe {
-                    field.copy_parameterized_attribute_value(
-                        &CFString::from_static_str("AXAttributedStringForRange"),
-                        parameter.as_ref(),
-                        NonNull::from(&mut result),
-                    )
-                },
                 "read bounded attributed caret context",
-            )?;
-            let result = NonNull::new(result.cast_mut()).ok_or_else(|| {
-                clipboard_error("The original field returned no attributed caret context.")
-            })?;
-            let attributed = typed::<CFAttributedString>(unsafe { CFRetained::from_raw(result) })?;
+                budget,
+            )? else {
+                return Ok(None);
+            };
+            let attributed = typed::<CFAttributedString>(value)?;
             if attributed.length() != range.len as isize {
                 return Err(InputError::new(InputErrorCode::StaleTarget, "The bounded attributed text length did not match the original range; use Copy."));
             }
             attributed.string().ok_or_else(|| {
                 clipboard_error("The original field returned no attributed text string.")
             })?
-        } else {
-            ax_result(status, "read bounded caret context")?;
-            let result = NonNull::new(result.cast_mut()).ok_or_else(|| {
-                InputError::new(
-                    InputErrorCode::UnsupportedField,
-                    "The field returned no caret context; use Copy.",
-                )
-            })?;
-            typed::<CFString>(unsafe { CFRetained::from_raw(result) })?
         };
         if string.length() != range.len as isize {
             return Err(InputError::new(InputErrorCode::StaleTarget, "The original text changed while capturing the caret, or the app uses unsupported text offsets; use Copy."));
@@ -1374,10 +1389,39 @@ mod platform {
                 units.as_mut_ptr(),
             )
         };
-        Ok(units)
+        Ok(Some(units))
     }
 
-    fn snapshot(field: &AXUIElement, budget: &Budget) -> Result<TextSnapshot, InputError> {
+    fn readable_text_length(field: &AXUIElement, budget: &Budget) -> Result<Option<usize>, InputError> {
+        // Request a count for this field only. No marker-range text is copied.
+        let Some(range) = parameterized_attribute(
+            field,
+            "AXTextMarkerRangeForUIElement",
+            field.as_ref(),
+            "locate the original field's text boundaries",
+            budget,
+        )? else {
+            return Ok(None);
+        };
+        let range = typed::<AXTextMarkerRange>(range)?;
+        let Some(length) = parameterized_attribute(
+            field,
+            "AXLengthForTextMarkerRange",
+            range.as_ref(),
+            "check the original field's readable length",
+            budget,
+        )? else {
+            return Ok(None);
+        };
+        Ok(typed::<CFNumber>(length)?
+            .as_isize()
+            .and_then(|length| usize::try_from(length).ok()))
+    }
+
+    fn current_selection(
+        field: &AXUIElement,
+        budget: &Budget,
+    ) -> Result<(usize, TextRange), InputError> {
         // Security checks precede ANY text read, at capture and completion.
         editable(field, budget)?;
         let total = typed::<CFNumber>(attribute(field, "AXNumberOfCharacters", budget)?)?
@@ -1399,8 +1443,30 @@ mod platform {
                 ));
             }
         }
+        Ok((total, selection))
+    }
+
+    fn snapshot(field: &AXUIElement, budget: &Budget) -> Result<TextSnapshot, InputError> {
+        let (total, selection) = current_selection(field, budget)?;
         let context_range = selection.context(total);
-        let context = read_text_range(field, context_range, budget)?;
+        let context = match read_text_range(field, context_range, budget)? {
+            Some(context) => Some(context),
+            None => {
+                // Chromium's rich editors can count paragraph separators in
+                // AXNumberOfCharacters that AXStringForRange omits. Trim only
+                // the context past the independently reported readable end.
+                let shorter = readable_text_length(field, budget)?
+                    .and_then(|end| selection.context_with_readable_end(total, end));
+                match shorter {
+                    Some(range) if range.len > 0 => read_text_range(field, range, budget)?,
+                    _ => None,
+                }
+            }
+        }
+        .ok_or_else(|| InputError::new(
+            InputErrorCode::UnsupportedField,
+            "The original field did not expose bounded caret text; use Copy.",
+        ))?;
         let snapshot = TextSnapshot {
             total,
             selection,
@@ -1769,17 +1835,32 @@ mod tests {
     }
 
     #[test]
-    fn bounded_attributed_fallback_is_only_for_unavailable_plain_ranges() {
+    fn text_range_fallback_is_only_for_unavailable_attributes() {
         for status in [-25212, -25205, -25213] {
-            assert!(attributed_range_fallback(status));
+            assert!(unavailable_text_attribute(status));
         }
         for status in [0, -25211, -25204, -25202, -25201] {
-            assert!(!attributed_range_fallback(status));
+            assert!(!unavailable_text_attribute(status));
         }
-        // The fallback decision never changes the captured/requested range.
-        let range = TextRange::checked(3, 0, 5).unwrap().context(5);
-        assert_eq!(range, TextRange { start: 0, len: 5 });
-        assert!(range.len <= MAX_TEXT_UNITS + 2 * CONTEXT_UNITS);
+    }
+
+    #[test]
+    fn bounds_rich_editor_context_by_readable_end_without_trimming_selection() {
+        let caret = TextRange::checked(21, 0, 27).unwrap();
+        assert_eq!(caret.context(27), TextRange { start: 0, len: 27 });
+        assert_eq!(
+            caret.context_with_readable_end(27, 26),
+            Some(TextRange { start: 0, len: 26 })
+        );
+        assert_eq!(caret.context_with_readable_end(27, 20), None);
+        assert_eq!(caret.context_with_readable_end(27, 27), None);
+
+        let selection = TextRange::checked(100, 3, 150).unwrap();
+        assert_eq!(
+            selection.context_with_readable_end(150, 147),
+            Some(TextRange { start: 36, len: 111 })
+        );
+        assert_eq!(selection.context_with_readable_end(150, 102), None);
     }
 
     #[test]

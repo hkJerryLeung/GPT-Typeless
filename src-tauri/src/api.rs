@@ -9,10 +9,13 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 // This is ChatGPT's web transcription endpoint; it is not the public API.
 const TRANSCRIBE_URL: &str = "https://chatgpt.com/backend-api/transcribe";
+const CHATGPT_TRANSCRIPTION_BUDGET: Duration = Duration::from_secs(60);
+const CHATGPT_TRANSCRIPTION_TIMEOUT: &str = "ChatGPT 轉錄逾時，錄音已保留";
 pub const OPENAI_TRANSCRIPTION_MODEL: &str = "gpt-transcribe";
 pub const GEMINI_TRANSCRIPTION_MODEL: &str = "gemini-3.5-transcribe";
 const OPENAI_MAX_AUDIO_BYTES: u64 = 25_000_000;
@@ -26,6 +29,7 @@ pub struct TranscribeClient {
     device_id: String,
     client: Client,
     url: String,
+    request_budget: Duration,
     retry_delay: Duration,
 }
 
@@ -41,10 +45,17 @@ impl TranscribeClient {
         client_version: String,
         device_id: String,
     ) -> Result<Self, String> {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .map_err(|e| format!("無法建立連線: {e}"))?;
+        // Reuse the connection pool across recordings. Credentials stay on each request.
+        static CLIENT: OnceLock<Result<Client, reqwest::Error>> = OnceLock::new();
+        let client = CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .timeout(CHATGPT_TRANSCRIPTION_BUDGET)
+                    .build()
+            })
+            .as_ref()
+            .map_err(|error| format!("無法建立連線: {error}"))?
+            .clone();
         Ok(Self {
             token,
             build_number,
@@ -52,6 +63,7 @@ impl TranscribeClient {
             device_id,
             client,
             url: TRANSCRIBE_URL.into(),
+            request_budget: CHATGPT_TRANSCRIPTION_BUDGET,
             retry_delay: Duration::from_secs(2),
         })
     }
@@ -62,9 +74,19 @@ impl TranscribeClient {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("audio.wav");
+        // Share one budget across uploads, backoff and the response body.
+        let started = Instant::now();
+        let mut last_error = None;
         for attempt in 0..3 {
             if attempt > 0 {
+                if self.request_budget.saturating_sub(started.elapsed()) <= self.retry_delay {
+                    break;
+                }
                 std::thread::sleep(self.retry_delay);
+            }
+            let remaining = self.request_budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
             }
             let part = multipart::Part::bytes(audio.clone())
                 .file_name(file_name.to_string())
@@ -73,6 +95,7 @@ impl TranscribeClient {
             let mut request = self
                 .client
                 .post(&self.url)
+                .timeout(remaining)
                 .bearer_auth(&self.token)
                 .header("accept", "application/json")
                 .header("accept-language", "zh-Hant,zh;q=0.9,en;q=0.8")
@@ -102,12 +125,18 @@ impl TranscribeClient {
                 .send()
             {
                 Ok(response) => response,
-                Err(error) if (error.is_timeout() || error.is_connect()) && attempt < 2 => continue,
+                Err(error) if error.is_timeout() => {
+                    return Err(CHATGPT_TRANSCRIPTION_TIMEOUT.into());
+                }
+                Err(error) if error.is_connect() => {
+                    last_error = Some("無法連接 ChatGPT，請檢查網絡後重試".into());
+                    continue;
+                }
                 Err(_) => return Err("無法連接 ChatGPT，請檢查網絡後重試".into()),
             };
             let status = response.status();
-            if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()) && attempt < 2
-            {
+            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                last_error = Some(status_message(status));
                 continue;
             }
             if !status.is_success() {
@@ -116,9 +145,15 @@ impl TranscribeClient {
             // Do not log response bodies: they can contain private speech.
             return response
                 .json::<TranscribeResult>()
-                .map_err(|_| "ChatGPT 回應格式已改變或轉錄未成功，錄音已保留".into());
+                .map_err(|error| {
+                    if error.is_timeout() {
+                        CHATGPT_TRANSCRIPTION_TIMEOUT.into()
+                    } else {
+                        "ChatGPT 回應格式已改變或轉錄未成功，錄音已保留".into()
+                    }
+                });
         }
-        unreachable!()
+        Err(last_error.unwrap_or_else(|| CHATGPT_TRANSCRIPTION_TIMEOUT.into()))
     }
 }
 
@@ -377,6 +412,35 @@ mod tests {
         assert!(error.contains("401"));
         assert!(!error.contains("private-response"));
         server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn timed_out_transcription_uses_one_request_budget() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TranscribeClient::from_fields(
+            "fixture-token".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+        .unwrap();
+        client.url = format!("http://{}/transcribe", listener.local_addr().unwrap());
+        client.request_budget = Duration::from_millis(300);
+        client.retry_delay = Duration::ZERO;
+        let path = sample_file("chatgpt-timeout");
+
+        // Withhold a response so the client's own deadline ends the upload.
+        assert_eq!(
+            client.transcribe(&path).err().unwrap(),
+            CHATGPT_TRANSCRIPTION_TIMEOUT
+        );
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_ok());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         std::fs::remove_file(path).unwrap();
     }
 
