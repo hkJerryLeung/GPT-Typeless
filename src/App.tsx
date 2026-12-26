@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AudioLines, BookOpen, Check, ChevronRight, Clock3, Copy, CornerDownLeft, FilePenLine, Home, Languages, MessageCircle, Mic, Receipt, Settings2, ShieldCheck, SlidersHorizontal, Square, TextQuote, X } from "lucide-react";
 import { activeProvider, defaultConfig, formatDuration, languageOptions, normalizeConfig, OPENAI_DIRECT_PROVIDER_ID, prepareConfig, redactApiKeys, speechProvider, storeProvider, supportsWebSearch, transcriptionReady, withTranscriptionService, type AppConfig, type AudioDevice, type DictationMode, type DictationResult, type FnStatus, type InsertionStatus, type ModelCatalog, type TranscriptionHistory, type TranscriptionService } from "./types";
@@ -152,8 +152,14 @@ export default function App() {
   const fnReady = config.fn_shortcut_enabled && fnStatus?.enabled && fnStatus.available;
   const fnShortcuts: Partial<Record<DictationMode, string>> = { dictate: "Fn", translate: "Fn+Shift", ask: "Fn+Space" };
   const needsAI = mode !== "dictate" || config.text_mode === "polish";
-  const wordCount = history.reduce((sum, item) => sum + Array.from(item.text.replace(/\s/g, "")).length, 0);
-  const duration = history.reduce((sum, item) => sum + item.duration, 0);
+  const { wordCount, duration } = useMemo(() => {
+    let wordCount = 0, duration = 0;
+    for (const item of history) {
+      duration += item.duration;
+      for (const character of item.text) if (!/\s/.test(character)) wordCount++;
+    }
+    return { wordCount, duration };
+  }, [history]);
   const disabled = !ready || saving || dictation.busy || updater.phase === "installing";
   const statusLabels = { idle: "就緒", starting: "啟動中", recording: "錄音中", processing: "處理中", done: "已完成", error: "需要留意" };
 

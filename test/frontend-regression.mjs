@@ -29,6 +29,13 @@ function fixture(options = {}, entry = "App") {
       return [fiber.slots[index].value, value => { fiber.slots[index].value = typeof value === "function" ? value(fiber.slots[index].value) : value; dirty = true; }];
     },
     useRef(initial) { const index = current.cursor++; if (!(index in current.slots)) current.slots[index] = { current: initial }; return current.slots[index]; },
+    useMemo(compute, deps) {
+      const index = current.cursor++, previous = current.slots[index];
+      if (!previous || !deps || deps.some((value, i) => !Object.is(value, previous.deps?.[i]))) {
+        current.slots[index] = { value: compute(), deps };
+      }
+      return current.slots[index].value;
+    },
     useEffect(create, deps) { effect(create, deps, false); },
     useLayoutEffect(create, deps) { effect(create, deps, true); },
     StrictMode: "Fragment",
@@ -142,7 +149,7 @@ function fixture(options = {}, entry = "App") {
     setTimeout(callback, delay) { const id = ++timerId; timers.set(id, callback); timerDelays.set(id, delay); return id; }, clearTimeout(id) { timers.delete(id); timerDelays.delete(id); },
   };
   const document = { activeElement: null, documentElement: { dataset: {}, classList: { toggle() {} } }, getElementById() { return {}; } };
-  const context = vm.createContext({ console, window, document, HTMLElement: class {}, URL, URLSearchParams, crypto: { randomUUID: () => `fixture-uuid-${++uuid}` },
+  const context = vm.createContext({ console, window, document, HTMLElement: class {}, URL, URLSearchParams, TextDecoder, crypto: { randomUUID: () => `fixture-uuid-${++uuid}` },
     Date: class extends Date { static now() { return time; } },
   });
   const loaded = [];
@@ -1134,6 +1141,62 @@ const tests = [
   }],
   ["history uses native IDs for delete and edit; search/filter use real entries", async () => {
     const s = fixture({ history: [{ id: "native-a", text: "香蕉", duration: 2, timestamp: 100000, mode: "dictate" }, { id: "native-b", text: "回答", duration: 3, timestamp: 110000, mode: "ask", app_name: "Safari" }] }); await s.drain(); await navigate(s, "歷史記錄"); change(s.byLabel("搜尋歷史記錄"), "Safari"); await s.drain(); assert.equal(s.nodes().filter(n => n.type === "article").length, 1); click(s.byLabel("編輯記錄")); await s.drain(); const textarea = s.nodes().find(n => n.type === "textarea"); change(textarea, "新回答"); await s.drain(); const form = s.nodes().find(n => n.type === "form"); form.props.onSubmit({ preventDefault() {} }); await s.drain(); assert.equal(s.calls.find(c => c.command === "update_history_item").args.id, "native-b"); click(s.byLabel("刪除記錄")); await s.drain(); assert.equal(s.calls.find(c => c.command === "delete_history_item").args.id, "native-b");
+  }],
+  ["vocabulary search reaches off-page aliases and never deletes a previous search's selection", async () => {
+    const dictionary = Array.from({ length: 121 }, (_, i) => ({ id: "w" + i, term: "詞彙 " + i, aliases: [i === 120 ? "海邊" : "山脈"] }));
+    const s = fixture({ config: { dictionary } }); await s.drain(); await navigate(s, "詞庫");
+    assert.equal(s.nodes().filter(n => n.type === "article").length, 60);
+    click(s.button("下一頁")); await s.drain(); assert.ok(s.byLabel("編輯 詞彙 60"));
+    s.byLabel("選取 詞彙 60").props.onChange({ target: { checked: true } }); await s.drain();
+    change(s.byLabel("搜尋詞庫"), "海邊"); await s.drain();
+    assert.equal(s.nodes().filter(n => n.type === "article").length, 1);
+    assert.ok(s.byLabel("編輯 詞彙 120")); assert.doesNotMatch(s.text(), /刪除已選/);
+    change(s.byLabel("搜尋詞庫"), "山脈"); await s.drain();
+    s.byLabel("選取全部搜尋結果").props.onChange({ target: { checked: true } }); await s.drain();
+    click(s.button("刪除已選 120 項")); await s.drain(); assert.equal(s.count("set_config"), 0);
+    click(s.button("取消")); await s.drain(); assert.equal(s.count("set_config"), 0);
+    click(s.button("刪除已選 120 項")); await s.drain(); click(s.button("確認刪除")); await s.drain();
+    assert.equal(s.count("set_config"), 1); assert.deepEqual(s.config.dictionary, [dictionary[120]]);
+  }],
+  ["snippet pagination clamps the last page after a delete and searches the full collection", async () => {
+    const snippets = Array.from({ length: 61 }, (_, i) => ({ id: "s" + i, trigger: "短語 " + i, content: "訊息 " + i }));
+    const s = fixture({ config: { snippets } }); await s.drain(); await navigate(s, "常用短語");
+    click(s.button("下一頁")); await s.drain();
+    assert.equal(s.nodes().filter(n => n.type === "article").length, 1);
+    click(s.byLabel("刪除 短語 60")); await s.drain(); assert.equal(s.config.snippets.length, 60);
+    assert.ok(s.byLabel("編輯 短語 0")); change(s.byLabel("搜尋短語"), "訊息 59"); await s.drain();
+    assert.ok(s.byLabel("編輯 短語 59"));
+  }],
+  ["history pages sort before slicing and search older raw text across filters", async () => {
+    const history = Array.from({ length: 61 }, (_, i) => ({ id: "h" + i, text: "語音 " + i, duration: 3, timestamp: 100000 + i, mode: i ? "dictate" : "ask", raw_text: i ? "" : "尋找原文" }));
+    const s = fixture({ history }); await s.drain(); await navigate(s, "歷史記錄");
+    const articles = () => s.nodes().filter(n => n.type === "article");
+    assert.equal(articles().length, 30); assert.match(s.nodeText(articles()[0]), /語音 60/);
+    click(s.button("下一頁")); await s.drain(); assert.match(s.nodeText(articles()[0]), /語音 30/);
+    change(s.byLabel("搜尋歷史記錄"), "尋找原文"); await s.drain();
+    assert.equal(articles().length, 1); assert.match(s.nodeText(articles()[0]), /語音 0/);
+    click(s.button("語音輸入")); await s.drain(); assert.equal(articles().length, 0);
+    click(s.button("問 AI")); await s.drain(); assert.equal(articles().length, 1);
+  }],
+  ["a pending CSV file read cannot write settings after the vocabulary screen unmounts", async () => {
+    const data = deferred(), s = fixture(); await s.drain(); await navigate(s, "詞庫");
+    click(s.button("匯入 CSV")); await s.drain();
+    const file = { size: 12, arrayBuffer: () => data.promise };
+    s.find(n => n.type === "input" && n.props.type === "file").props.onChange({ currentTarget: { files: [file] } });
+    await s.drain(); s.cleanup();
+    data.resolve(new TextEncoder().encode("詞條\n").buffer); await s.drain();
+    assert.equal(s.count("set_config"), 0);
+  }],
+  ["an active CSV import survives Strict Mode and skips a duplicate normalized spelling", async () => {
+    const s = fixture({ config: { dictionary: [{ id: "d", term: "Café", aliases: ["別名"] }] } });
+    await s.drain(); await navigate(s, "詞庫"); s.strictRestart(); await s.drain();
+    click(s.button("匯入 CSV")); await s.drain();
+    const bytes = new TextEncoder().encode("CAFE\u0301\n新詞條\n").buffer;
+    const file = { size: bytes.byteLength, arrayBuffer: async () => bytes };
+    s.find(n => n.type === "input" && n.props.type === "file").props.onChange({ currentTarget: { files: [file] } });
+    await s.drain(); assert.equal(s.count("set_config"), 1);
+    assert.equal(s.config.dictionary.length, 2); assert.equal(s.config.dictionary[0].aliases[0], "別名");
+    assert.equal(s.config.dictionary[1].term, "新詞條");
   }],
   ["dictionary edits and snippets persist real config without touching token or provider key", async () => {
     const s = fixture({ config: { providers: [provider], dictionary: [{ id: "word-id", term: "品牌", aliases: ["別名"] }], snippets: [{ id: "snippet-id", trigger: "聯絡", content: "電話文字" }] } }); await s.drain(); await navigate(s, "詞庫"); click(s.byLabel("編輯 品牌")); await s.drain(); const input = s.nodes().find(n => n.type === "input" && n.props.required); change(input, "正確品牌"); await s.drain(); s.nodes().find(n => n.type === "form").props.onSubmit({ preventDefault() {} }); await s.drain(); let saved = s.calls.filter(c => c.command === "set_config").at(-1).args.config; assert.equal(saved.dictionary[0].id, "word-id"); assert.equal(saved.dictionary[0].term, "正確品牌"); assert.equal(saved.chatgpt_token, "synthetic-token"); assert.equal(saved.providers[0].api_key, ""); await navigate(s, "常用短語"); click(s.byLabel("編輯 聯絡")); await s.drain(); change(s.nodes().find(n => n.type === "textarea"), "新的聯絡文字"); await s.drain(); s.nodes().find(n => n.type === "form").props.onSubmit({ preventDefault() {} }); await s.drain(); saved = s.calls.filter(c => c.command === "set_config").at(-1).args.config; assert.equal(saved.snippets[0].id, "snippet-id"); assert.equal(saved.snippets[0].content, "新的聯絡文字");

@@ -62,7 +62,7 @@ fieldset { border:0; margin:0; padding:0; min-width:0; }
 .sidebar-setup { display:flex; align-items:center; justify-content:space-between; width:100%; padding:7px 8px; color:var(--secondary); font-size:11px; text-align:left; }
 .sidebar-setup:hover:not(:disabled) { color:var(--text); }
 .sidebar-bottom > small { display:block; font-size:10px; color:var(--secondary); padding:10px 8px 0; }
-.app-content { overflow:auto; padding:20px 40px 40px; min-width:0; position:relative; }
+.app-content { --top-inset:20px; overflow:auto; padding:var(--top-inset) 40px 40px; min-width:0; position:relative; }
 .content-drag { height:20px; position:absolute; left:0; right:0; top:0; }
 .home-heading { margin:22px 0 28px; }
 .home-heading h1 { font-size:44px; line-height:1.23; letter-spacing:-1.5px; font-weight:650; }
@@ -184,6 +184,12 @@ kbd { font-family:inherit; display:inline-flex; align-items:center; justify-cont
 .collection-count { font-size:13px; display:flex; gap:10px; align-items:center; }
 .collection-count span,.count { color:var(--secondary); font-size:11px; font-weight:400; }
 .date-label { font-size:11px; font-weight:400; color:var(--secondary); margin:22px 0 9px; }
+.collection-pages { position:sticky; top:calc(-1 * var(--top-inset)); z-index:1; background:var(--surface); display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:4px; padding:8px 0; margin-bottom:8px; font-size:12px; font-variant-numeric:tabular-nums; }
+.collection-pages ~ :is(.history-groups,.dictionary-grid,.snippet-list) :is(input,button,summary,a) { scroll-margin-top:55px; }
+.collection-pages > span:first-child { margin-right:auto; color:var(--secondary); }
+.collection-pages button { padding:5px 8px; min-width:28px; border-radius:6px; }
+.collection-pages button:hover:not(:disabled) { background:var(--hover); }
+.collection-pages button[aria-current="page"] { font-weight:600; background:var(--selected); }
 .history-list { border:1px solid var(--border); border-radius:10px; overflow:hidden; }
 .history-item { display:flex; align-items:flex-start; gap:16px; padding:17px 15px; border-bottom:1px solid var(--border); }
 .history-item:last-child { border-bottom:0; }

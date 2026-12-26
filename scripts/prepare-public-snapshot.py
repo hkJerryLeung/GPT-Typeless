@@ -36,6 +36,7 @@ src/types.ts
 src/vite-env.d.ts
 src/components/AnswerText.tsx
 src/components/ApiSettings.tsx
+src/components/CollectionPage.tsx
 src/components/HistoryPage.tsx
 src/components/Icons.tsx
 src/components/Modal.tsx
