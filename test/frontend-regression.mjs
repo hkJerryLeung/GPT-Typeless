@@ -12,6 +12,10 @@ const releaseVersion = JSON.parse(fs.readFileSync(path.join(repo, "package.json"
 const ts = createRequire(path.join(repo, "package.json"))("typescript");
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const clone = value => JSON.parse(JSON.stringify(value));
+const interrupted = (id = "rec_9001.wav") => ({
+  message: "辨識連線中斷",
+  recording_id: id,
+});
 const provider = { id: "saved-profile", name: "Gemini", kind: "gemini", base_url: "https://example.invalid/v1beta", model: "fixture-model", polish_model: "", speech_model: "", has_key: true };
 const officialGemini = { ...provider, base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-3.8-flash" };
 const syntheticConfig = { chatgpt_token: "synthetic-token", oai_client_build_number: "keep-build", oai_client_version: "keep-version", oai_device_id: "keep-device", hotkey: "Cmd+Shift+R", recording_format: "wav", audio_device: "Built-in Microphone", app_rules: [], providers: [] };
@@ -93,8 +97,15 @@ function fixture(options = {}, entry = "App") {
     if (command === "cancel_recording") { if (options.cancelGate) await options.cancelGate.promise; if (options.cancelFailure) throw new Error("mock cancel failure"); recording = false; return; }
     if (command === "complete_dictation") {
       if (options.transcriptionGate) await options.transcriptionGate.promise;
+      if (options.interrupted) throw clone(options.interrupted);
       if (options.transcriptionFailure) throw new Error(typeof options.transcriptionFailure === "string" ? options.transcriptionFailure : "mock processing failure");
       time += 3000; return { text: options.empty ? "  " : "測試轉錄", raw_text: "辨識原文", inserted: false, app_name: "TextEdit", mode: args.mode, ...options.result };
+    }
+    if (command === "dismiss_interrupted") return;
+    if (command === "retry_transcription") {
+      if (options.retryGate) await options.retryGate.promise;
+      if (options.retryFailure) throw new Error("mock retry failure");
+      return { history: null, text: "重試的原文", raw_text: "重試的原文", inserted: false, paste_posted: false, app_name: "", mode: "raw", ...options.retryResult };
     }
     if (command === "test_microphone") { if (options.microphoneGate) await options.microphoneGate.promise; if (options.microphoneFailure) throw new Error("mock no microphone input"); return "收到 2.0 秒音訊，沒有上傳。"; }
     if (command === "test_insertion") {
@@ -866,6 +877,152 @@ const tests = [
   }],
   ["empty or failed dictation never fabricates text or copies output", async () => {
     for (const options of [{ empty: true }, { transcriptionFailure: true }]) { const s = fixture(options, "hook"); await s.drain(); s.hook().recordClick(); await s.drain(); s.hook().recordClick(); await s.drain(); assert.equal(s.hook().status, "error"); assert.equal(s.hookResult(), undefined); assert.equal(s.count("copy_to_clipboard"), 0); assert.equal(s.hook().recordDisabled, false); }
+  }],
+  ["an interrupted request offers manual raw transcription without another recording or paste", async () => {
+    const s = fixture({ interrupted: interrupted(), config: { auto_insert: true, history_enabled: false } });
+    await s.drain(); await cycle(s);
+    assert.match(s.text(), /辨識連線中斷/);
+    assert.match(s.text(), /ChatGPT/);
+    assert.match(s.text(), /不會自動輸入/);
+    assert.doesNotMatch(s.text(), /rec_9001|audio\.wav/);
+    assert.equal(s.count("retry_transcription"), 0);
+    const initialReads = s.count("get_transcription_history");
+    click(s.button("重試轉錄")); await s.drain();
+    const retry = s.calls.find(c => c.command === "retry_transcription");
+    assert.deepEqual(clone(retry.args), { recordingId: interrupted().recording_id, service: "chatgpt", providerId: null });
+    assert.equal(s.count("start_recording"), 1);
+    assert.equal(s.count("complete_dictation"), 1);
+    assert.equal(s.count("get_transcription_history"), initialReads);
+    assert.equal(s.count("copy_to_clipboard"), 0);
+    assert.match(s.text(), /重試的原文/);
+    assert.doesNotMatch(s.text(), /重試轉錄|辨識連線中斷/);
+  }],
+  ["retry stays available on failure and duplicate or stale button events cannot bill twice", async () => {
+    const options = { interrupted: interrupted(), retryFailure: true };
+    const s = fixture(options);
+    await s.drain(); await cycle(s);
+    click(s.button("重試轉錄")); await s.drain();
+    assert.match(s.text(), /mock retry failure/);
+    options.retryFailure = false;
+    options.retryGate = deferred();
+    const run = s.button("重試轉錄").props.onClick;
+    run(); run(); hotkey(s, true); hotkey(s, false); await s.drain();
+    assert.equal(s.count("start_recording"), 1);
+    assert.equal(s.count("retry_transcription"), 2);
+    options.retryGate.resolve(); await s.drain();
+    run(); await s.drain();
+    assert.equal(s.count("retry_transcription"), 2);
+    assert.doesNotMatch(s.text(), /mock retry failure|重試轉錄/);
+  }],
+  ["disabling updates for outstanding retries never blocks a new recording or deletes its WAV", async () => {
+    const options = { interrupted: interrupted(), updateInfo: { version: "1.4.0", current_version: releaseVersion } };
+    const s = fixture(options);
+    await s.drain(); await cycle(s);
+    options.interrupted = interrupted("rec_9002.wav");
+    await cycle(s);
+    const actions = label => s.nodes().filter(n => n.type === "button" && s.nodeText(n).trim() === label);
+    assert.equal(actions("重試轉錄").length, 2);
+    const stale = actions("重試轉錄")[0].props.onClick;
+    click(actions("略過")[0]); await s.drain(); stale(); await s.drain();
+    assert.equal(s.count("retry_transcription"), 0);
+    assert.equal(actions("重試轉錄").length, 1);
+    s.runTimers(); await s.drain(); s.runTimers(); await s.drain();
+    assert.equal(s.count("install_update"), 0);
+    click(s.button("重試轉錄")); await s.drain();
+    assert.deepEqual(clone(s.calls.find(c => c.command === "dismiss_interrupted").args), { recordingId: "rec_9001.wav" });
+    assert.equal(s.calls.find(c => c.command === "retry_transcription").args.recordingId, "rec_9002.wav");
+    assert.equal(s.count("cleanup_old_recordings"), 0);
+    assert.equal(s.count("delete_history_item"), 0);
+  }],
+  ["neither a clipboard warning nor an ambiguous completion error authorizes a second upload", async () => {
+    for (const options of [{ transcriptionFailure: true }, { empty: true }, { result: { paste_posted: true, warning: "請確認" } },
+      { interrupted: interrupted("../other.wav") }, { interrupted: { message: "invalid", recording_id: 42 } }]) {
+      const s = fixture(options); await s.drain(); await cycle(s);
+      assert.doesNotMatch(s.text(), /重試轉錄/);
+      assert.equal(s.count("retry_transcription"), 0);
+    }
+  }],
+  ["an unavailable insertion reply preserves text without asserting that a paste was posted", async () => {
+    const s = fixture({ result: { insertion_unknown: true, paste_posted: false, warning: "無法確認自動輸入結果。", insertion_detail: "dispatch unavailable" } });
+    await s.drain(); await cycle(s);
+    assert.match(s.text(), /測試轉錄/);
+    assert.match(s.text(), /請先確認原本輸入位置/);
+    assert.doesNotMatch(s.text(), /重試轉錄|可複製後切換到輸入位置|已送出文字|已插入文字|設定自動輸入權限/);
+    assert.equal(s.count("copy_to_clipboard"), 0);
+    click(s.button("複製")); await s.drain();
+    assert.equal(s.count("copy_to_clipboard"), 1);
+  }],
+  ["retry checks current speech credentials and never resends an earlier task, translation or selection", async () => {
+    let missing = 0;
+    const s = fixture({ interrupted: interrupted(), hook: { mode: "edit", onMissingTranscriptionCredential: () => missing++ } }, "hook");
+    await s.drain(); s.hook().recordClick(); await s.drain(); s.hook().recordClick(); await s.drain();
+    const row = s.hook().interrupted[0];
+    assert.equal(row.mode, "edit");
+    assert.deepEqual(Object.keys(row).sort(), ["duration", "endedAt", "mode", "recordingId"]);
+    assert.equal(s.hook().lockForUpdate(), false);
+    s.updateHook({ config: { ...s.config, transcription_service: "chatgpt", chatgpt_token: "" } }); await s.drain();
+    await s.hook().retryTranscription(row); assert.equal(missing, 1);
+    assert.equal(s.count("retry_transcription"), 0);
+    s.updateHook({ mode: "ask", config: { ...s.config, translation_language: "日本語", text_mode: "polish", web_search_enabled: true, transcription_service: "gemini",
+      transcription_provider_id: officialGemini.id, providers: [{ ...officialGemini, api_key: "" }] }, recordingBlocked: true });
+    await s.drain(); await s.hook().retryTranscription(row); assert.equal(s.count("retry_transcription"), 0);
+    s.updateHook({ recordingBlocked: false }); await s.drain();
+    await s.hook().retryTranscription(row); await s.drain();
+    assert.deepEqual(clone(s.calls.find(c => c.command === "retry_transcription").args),
+      { recordingId: "rec_9001.wav", service: "gemini", providerId: officialGemini.id });
+    assert.equal(s.hookResult().mode, "raw");
+    assert.equal(s.hookResult().text, s.hookResult().raw_text);
+    assert.equal(s.count("process_text"), 0);
+    assert.equal(s.count("set_translation_language"), 0);
+    assert.equal(s.count("copy_to_clipboard"), 0);
+    for (const call of s.calls.filter(c => c.command === "set_voice_status")) {
+      assert.deepEqual(Object.keys(call.args).sort(), ["mode", "pickerOpen", "status"]);
+    }
+  }],
+  ["a prior result must be dismissed before a different retry can replace it", async () => {
+    const options = { interrupted: interrupted() };
+    const s = fixture(options);
+    await s.drain(); await cycle(s);
+    options.interrupted = interrupted("rec_9002.wav"); await cycle(s);
+    const buttons = s.nodes().filter(n => n.type === "button" && s.nodeText(n).trim() === "重試轉錄");
+    const stale = buttons[0].props.onClick;
+    click(buttons[1]); await s.drain();
+    assert.match(s.text(), /重試的原文/);
+    assert.equal(s.button("重試轉錄").props.disabled, true);
+    stale(); await s.drain();
+    assert.equal(s.count("retry_transcription"), 1);
+    click(s.byLabel("關閉結果")); await s.drain();
+    assert.equal(s.button("重試轉錄").props.disabled, false);
+    click(s.button("重試轉錄")); await s.drain(); assert.equal(s.count("retry_transcription"), 2);
+    assert.doesNotMatch(s.text(), /未完成的轉錄/);
+  }],
+  ["a manual raw result enters history once without an extra read, insertion or premature copy", async () => {
+    const s = fixture({ interrupted: interrupted(), retryResult: { history: { id: "retry", timestamp: 110000, duration: 2, previous_version: "v0", version: "v1" } } });
+    await s.drain(); await cycle(s); click(s.button("重試轉錄")); await s.drain();
+    assert.equal(s.count("get_transcription_history"), 1);
+    assert.equal(s.count("copy_to_clipboard"), 0);
+    await navigate(s, "歷史記錄");
+    assert.equal(s.nodes().filter(n => n.props?.className === "history-item").length, 1);
+    assert.match(s.text(), /重試的原文/);
+    click(s.byLabel("複製記錄")); await s.drain();
+    assert.equal(s.calls.find(c => c.command === "copy_to_clipboard").args.text, "重試的原文");
+  }],
+  ["an interrupted hotkey away from Home keeps a clear route back to the saved audio", async () => {
+    const s = fixture({ interrupted: interrupted() });
+    await s.drain(); await navigate(s, "歷史記錄");
+    hotkey(s, true); await s.drain(); hotkey(s, false); await s.drain();
+    assert.equal(s.count("complete_dictation"), 1);
+    click(s.button("在首頁查看")); await s.drain();
+    assert.match(s.text(), /重試轉錄/);
+    assert.equal(s.count("retry_transcription"), 0);
+  }],
+  ["a history warning after manual recovery never suggests permission changes or another paid request", async () => {
+    const s = fixture({ interrupted: interrupted(), trusted: false, postEvent: false, retryResult: { warning: "歷史記錄未能儲存" } });
+    await s.drain(); await cycle(s); click(s.button("重試轉錄")); await s.drain();
+    assert.match(s.text(), /歷史記錄未能儲存/); assert.match(s.text(), /重試的原文/);
+    assert.doesNotMatch(s.text(), /重試轉錄|設定自動輸入權限/);
+    assert.equal(s.count("get_transcription_history"), 1);
+    assert.equal(s.count("request_accessibility"), 0);
   }],
   ["Escape cancels active recording without transcription or history refresh", async () => {
     const s = fixture(); await s.drain(); record(s); await s.drain(); const before = s.count("get_transcription_history"); s.dispatch("keydown", { key: "Escape", preventDefault() {} }); await s.drain(); assert.equal(s.count("cancel_recording"), 1); assert.equal(s.count("complete_dictation"), 0); assert.equal(s.count("stop_recording"), 0); assert.equal(s.count("get_transcription_history"), before);

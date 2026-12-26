@@ -15,6 +15,14 @@ pub fn prepare(
     config: &AppConfig,
     storage: &Storage,
 ) -> PreparedText {
+    // Silence must not turn selected text into a new AI request.
+    if raw.trim().is_empty() {
+        return PreparedText {
+            text: String::new(),
+            warning: None,
+            may_insert: false,
+        };
+    }
     let local = apply_local(raw, config);
     let ai_mode = match mode {
         "translate" => Some("translate"),

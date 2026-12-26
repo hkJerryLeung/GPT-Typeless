@@ -1,10 +1,24 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
-import { languageOptions, transcriptionReady, type AppConfig, type DictationMode, type DictationResult, type RecordingStatus, type VoiceStatus } from "../types";
+import { languageOptions, speechProvider, transcriptionReady, type AppConfig, type DictationMode, type DictationResult, type RecordingStatus, type VoiceStatus } from "../types";
+
+// The native side holds file identity. Never keep an absolute path, insertion
+// target, selection or credential in an outstanding retry.
+interface Interrupted {
+  recordingId: string;
+  duration: number;
+  endedAt: number;
+  mode: DictationMode;
+}
+function isInterrupted(error: unknown): error is { message: string; recording_id: string } {
+  return !!error && typeof error === "object" && "message" in error && typeof error.message === "string"
+    && "recording_id" in error && typeof error.recording_id === "string" && /^rec_[0-9]+\.wav$/.test(error.recording_id);
+}
 
 interface Options {
   config: AppConfig; ready: boolean; mode: DictationMode; recordingBlocked?: boolean;
+  protectResult?: boolean;
   fnAvailable?: boolean; onModeChange?: (mode: DictationMode) => void;
   // Persists one change and synchronizes the main window's config/ref on success.
   onTranslationLanguageChange: (language: string) => Promise<void>;
@@ -18,6 +32,12 @@ export function useDictation(options: Options) {
   const [status, setStatus] = useState<VoiceStatus>("idle");
   const [message, setMessage] = useState("");
   const [elapsed, setElapsed] = useState(0);
+  const [interrupted, setInterrupted] = useState<Interrupted[]>([]);
+  const pending = useRef<Interrupted[]>([]);
+  const setPending = (rows: Interrupted[]) => {
+    pending.current = rows;
+    setInterrupted(rows);
+  };
   const [testing, setTesting] = useState(false);
   const [microphoneMessage, setMicrophoneMessage] = useState("");
   const [microphoneError, setMicrophoneError] = useState(false);
@@ -129,6 +149,52 @@ export function useDictation(options: Options) {
     return true;
   };
 
+  const present = async (result: DictationResult) => {
+    if (!result.text.trim()) { setStatus("error"); setMessage("沒有辨識到文字"); latest.current.onError(result.warning || "請確認麥克風及錄音內容。"); return; }
+    latest.current.onResult(result);
+    // Successful native insertion preserves the user's clipboard. Copy is always explicit.
+    setStatus("done");
+    if (result.insertion_unknown) setMessage("請先確認原本輸入位置");
+    else if (result.inserted) setMessage("已插入原來的輸入位置");
+    else if (result.mode === "ask") setMessage("回答已準備好");
+    else if (result.paste_posted) setMessage("已送出文字，請確認原本輸入位置");
+    else setMessage("文字已準備好，可複製貼上");
+    try { await latest.current.onHistoryRefresh(result); } catch { latest.current.onError("文字已完成，暫時無法重新載入歷史記錄。"); }
+  };
+
+  const dismissInterrupted = (row: Interrupted) => {
+    if (stopPromiseRef.current || !pending.current.includes(row)) return;
+    setPending(pending.current.filter(item => item !== row));
+    // This removes only the temporary retry reference. The WAV remains local.
+    void invoke("dismiss_interrupted", { recordingId: row.recordingId }).catch(() => {});
+  };
+
+  const retryTranscription = (row: Interrupted): Promise<void> => {
+    const { config, ready, recordingBlocked, protectResult } = latest.current;
+    if (!ready || recordingBlocked || protectResult || updateLockRef.current || startPromiseRef.current || cancelPromiseRef.current ||
+        recordingRef.current || microphoneTestRef.current || !pending.current.includes(row)) return Promise.resolve();
+    if (stopPromiseRef.current) return stopPromiseRef.current;
+    if (!transcriptionReady(config)) { latest.current.onMissingTranscriptionCredential(); return Promise.resolve(); }
+    // Use the existing processing lock before React can render the disabled buttons.
+    stopStageRef.current = "processing";
+    setStatus("processing"); setElapsed(row.duration); setMessage("正在重試轉錄…"); latest.current.onError("");
+    const retry = async () => {
+      try {
+        const result = await invoke<DictationResult>("retry_transcription", {
+          recordingId: row.recordingId, service: config.transcription_service, providerId: speechProvider(config)?.id ?? null,
+        });
+        setPending(pending.current.filter(item => item !== row));
+        await present(result);
+      } catch (error) {
+        setStatus("error"); setMessage("重試未完成"); latest.current.onError("轉錄失敗：" + String(error));
+      } finally {
+        stopPromiseRef.current = null; stopStageRef.current = null;
+      }
+    };
+    stopPromiseRef.current = retry();
+    return stopPromiseRef.current;
+  };
+
   const finishRecording = (): Promise<void> => {
     if (microphoneTestRef.current || cancelRequestedRef.current || cancelPromiseRef.current) return Promise.resolve();
     if (stopPromiseRef.current) return stopPromiseRef.current;
@@ -158,12 +224,18 @@ export function useDictation(options: Options) {
         }
         recordingRef.current = false; ownerRef.current = null; startedAtRef.current = null;
         setElapsed(audio.duration); stopStageRef.current = "processing"; setMessage("正在辨識及處理文字…");
-        const result = await invoke<DictationResult>("complete_dictation", { audioPath: audio.audio_path, mode: sessionRef.current.mode });
-        if (!result.text.trim()) { setStatus("error"); setMessage("沒有辨識到文字"); latest.current.onError(result.warning || "請確認麥克風及錄音內容。"); return; }
-        latest.current.onResult(result);
-        // Successful native insertion preserves the user's clipboard. Copy is always explicit.
-        setStatus("done"); setMessage(result.inserted ? "已插入原來的輸入位置" : result.mode === "ask" ? "回答已準備好" : result.paste_posted ? "已送出文字，請確認原本輸入位置" : "文字已準備好，可複製貼上");
-        try { await latest.current.onHistoryRefresh(result); } catch { latest.current.onError("文字已完成，暫時無法重新載入歷史記錄。"); }
+        const endedAt = Date.now(), mode = sessionRef.current.mode;
+        let result: DictationResult;
+        try {
+          result = await invoke<DictationResult>("complete_dictation", { audioPath: audio.audio_path, mode });
+        } catch (error) {
+          if (!isInterrupted(error)) throw error;
+          const recordingId = error.recording_id;
+          setPending([...pending.current.filter(row => row.recordingId !== recordingId), { recordingId, duration: audio.duration, endedAt, mode }]);
+          setStatus("error"); setMessage("錄音已保存在本機"); latest.current.onError("轉錄失敗：" + error.message);
+          return;
+        }
+        await present(result);
       } catch (error) { setStatus("error"); setMessage("處理失敗，錄音已保存在本機"); latest.current.onError("轉錄失敗：" + String(error)); }
       finally { stopPromiseRef.current = null; stopStageRef.current = null; }
     };
@@ -251,13 +323,14 @@ export function useDictation(options: Options) {
   };
   // Synchronous guard closes the gap between deciding to install and React's next render.
   const lockForUpdate = () => {
-    if (!latest.current.ready || updateLockRef.current || microphoneTestRef.current || startPromiseRef.current || stopPromiseRef.current || cancelPromiseRef.current || recordingRef.current || ownerRef.current) return false;
+    if (!latest.current.ready || updateLockRef.current || pending.current.length || microphoneTestRef.current || startPromiseRef.current || stopPromiseRef.current || cancelPromiseRef.current || recordingRef.current || ownerRef.current) return false;
     updateLockRef.current = true;
     return true;
   };
   const unlockAfterUpdate = () => { updateLockRef.current = false; };
   const updateLocked = () => updateLockRef.current;
   return { status, message, elapsed, testing, microphoneMessage, microphoneError, recordClick, cancelRecording, testMicrophone, lockForUpdate, unlockAfterUpdate, updateLocked,
+    interrupted, retryTranscription, dismissInterrupted,
     recording: status === "recording", busy: status === "starting" || status === "recording" || status === "processing" || testing,
     recordDisabled: !options.ready || options.recordingBlocked || status === "starting" || status === "processing" || testing,
   };

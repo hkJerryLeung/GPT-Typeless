@@ -7,6 +7,7 @@ mod macos_input;
 mod microphone;
 mod models;
 mod recording_shortcut;
+mod recovery;
 mod setup_drag;
 mod single_key_shortcut;
 mod storage;
@@ -17,6 +18,7 @@ mod voice_panel;
 
 use api::TranscribeClient;
 use audio::{AudioDevice, AudioManager, StopRecordingResult};
+use recovery::{DictationError, PendingRecordings, Recording};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -89,6 +91,7 @@ pub struct AppState {
     main_focused: Arc<AtomicBool>,
     config_lock: Arc<tokio::sync::Mutex<()>>,
     target: Mutex<Option<TargetContext>>,
+    pending_recordings: PendingRecordings,
     fn_shortcut: Mutex<Option<fn_shortcut::FnShortcut>>,
     fn_error: Mutex<Option<String>>,
     update_gate: updater::ActivityGate,
@@ -249,7 +252,9 @@ async fn transcribe_audio(
     tauri::async_runtime::spawn_blocking(move || {
         let _processing_guard = processing_guard;
         let config = storage.load_settings()?;
-        let (text, duration) = transcribe_file(&audio_path, &config, &storage)?;
+        let recording = Recording::open(audio_path.as_ref(), &storage)?;
+        let duration = recording.duration;
+        let text = transcribe_file(recording, &config, &storage)?;
         if config.history_enabled {
             storage.add_history(text.clone(), duration)?;
         }
@@ -260,29 +265,10 @@ async fn transcribe_audio(
 }
 
 fn transcribe_file(
-    audio_path: &str,
+    recording: Recording,
     config: &AppConfig,
     storage: &Storage,
-) -> Result<(String, u64), String> {
-    let path = std::fs::canonicalize(audio_path).map_err(|e| e.to_string())?;
-    let recordings = std::fs::canonicalize(storage.recordings_dir()).map_err(|e| e.to_string())?;
-    if !path.starts_with(recordings) || path.extension().and_then(|s| s.to_str()) != Some("wav") {
-        return Err("只可以轉錄 GPT-Typeless 嘅錄音檔案".into());
-    }
-    let mut reader = hound::WavReader::open(&path).map_err(|e| format!("錄音檔案無效: {e}"))?;
-    let frames = reader.duration();
-    let sample_rate = reader.spec().sample_rate;
-    let duration = u64::from(frames) / u64::from(sample_rate);
-    let seconds = f64::from(frames) / f64::from(sample_rate);
-    let first = reader
-        .samples::<i16>()
-        .next()
-        .transpose()
-        .map_err(|e| e.to_string())?;
-    if first.is_none() {
-        return Err("錄音冇收到聲音，請檢查麥克風權限".into());
-    }
-    drop(reader);
+) -> Result<String, String> {
     let text = match config.speech_provider()? {
         None => {
             let token = storage.chatgpt_token()?;
@@ -295,7 +281,7 @@ fn transcribe_file(
                 config.oai_client_version.clone(),
                 config.oai_device_id.clone(),
             )?
-            .transcribe(&path)?
+            .transcribe_file(recording.file, recording.name.as_ref())?
             .text
         }
         Some(provider) => {
@@ -311,14 +297,14 @@ fn transcribe_file(
                 selected_model
             };
             let reply = if provider.kind == "gemini" {
-                api::transcribe_gemini(&provider, model, &path, &key)?
+                api::transcribe_gemini(&provider, model, recording.file, &key)?
             } else {
-                api::transcribe_openai(model, &path, &key, seconds)?
+                api::transcribe_openai(model, recording.file, &key, recording.seconds)?
             };
             storage.record_api_response(reply)?
         }
     };
-    Ok((text, duration))
+    Ok(text)
 }
 
 #[tauri::command]
@@ -528,10 +514,65 @@ struct DictationResult {
     raw_text: String,
     inserted: bool,
     paste_posted: bool,
+    insertion_unknown: bool,
     warning: Option<String>,
     insertion_detail: Option<String>,
     app_name: String,
     mode: String,
+}
+
+impl DictationResult {
+    fn warn(&mut self, message: &str) {
+        self.warning = Some(match self.warning.take() {
+            Some(previous) => format!("{previous} {message}"),
+            None => message.to_owned(),
+        });
+    }
+
+    fn save_history(&mut self, storage: &Storage, config: &AppConfig, duration: u64) {
+        if !config.history_enabled || self.text.trim().is_empty() {
+            return;
+        }
+        match storage.add_dictation_history(
+            self.text.clone(),
+            self.raw_text.clone(),
+            self.mode.clone(),
+            self.app_name.clone(),
+            duration,
+        ) {
+            Ok(receipt) => self.history = Some(receipt),
+            Err(error) => self.warn(&format!("歷史記錄未能儲存：{error}")),
+        }
+    }
+}
+
+#[tauri::command]
+fn dismiss_interrupted(recording_id: String, state: State<'_, AppState>) {
+    state.pending_recordings.dismiss(&recording_id);
+}
+
+#[tauri::command]
+async fn retry_transcription(
+    recording_id: String,
+    service: storage::TranscriptionService,
+    provider_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<DictationResult, String> {
+    let processing_guard = state.update_gate.begin_standalone_processing()?;
+    let storage = state.storage.clone();
+    let pending = state.pending_recordings.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _processing_guard = processing_guard;
+        pending.retry(
+            &recording_id,
+            service,
+            provider_id.as_deref(),
+            &storage,
+            transcribe_file,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -540,11 +581,11 @@ async fn complete_dictation(
     mode: Option<String>,
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<DictationResult, String> {
+) -> Result<DictationResult, DictationError> {
     let processing_guard = state.update_gate.begin_processing()?;
     let mode = mode.unwrap_or_else(|| "dictate".into());
     if !["dictate", "translate", "edit", "ask"].contains(&mode.as_str()) {
-        return Err("未知嘅錄音模式".into());
+        return Err("未知嘅錄音模式".to_owned().into());
     }
     let context = state
         .target
@@ -554,12 +595,16 @@ async fn complete_dictation(
         .unwrap_or_default();
     let token = context.token;
     let storage = state.storage.clone();
-    let request_mode = mode.clone();
+    let request_mode = mode;
+    let pending = state.pending_recordings.clone();
     let worker_guard = processing_guard.clone();
     let processed = tauri::async_runtime::spawn_blocking(move || {
         let _worker_guard = worker_guard;
         let config = storage.load_settings()?;
-        let (raw_text, duration) = transcribe_file(&audio_path, &config, &storage)?;
+        let recording = Recording::open(audio_path.as_ref(), &storage)?;
+        let duration = recording.duration;
+        let raw_text =
+            pending.attempt(recording, |file| transcribe_file(file, &config, &storage))?;
         let prepared = dictation::prepare(
             &raw_text,
             &request_mode,
@@ -568,43 +613,27 @@ async fn complete_dictation(
             &config,
             &storage,
         );
-        let mut warning = prepared.warning;
-        let mut history = None;
-        if config.history_enabled && !prepared.text.trim().is_empty() {
-            match storage.add_dictation_history(
-                prepared.text.clone(),
-                raw_text.clone(),
-                request_mode.clone(),
-                context.app_name.clone(),
-                duration,
-            ) {
-                Ok(receipt) => history = Some(receipt),
-                Err(error) => {
-                    warning = Some(format!(
-                        "{} 歷史記錄未能儲存：{error}",
-                        warning.unwrap_or_default()
-                    ))
-                }
-            }
-        }
-        Ok::<_, String>((
-            DictationResult {
-                history,
-                text: prepared.text,
-                raw_text,
-                inserted: false,
-                paste_posted: false,
-                warning,
-                insertion_detail: None,
-                app_name: context.app_name,
-                mode: request_mode,
-            },
+        let mut result = DictationResult {
+            history: None,
+            text: prepared.text,
+            raw_text,
+            inserted: false,
+            paste_posted: false,
+            insertion_unknown: false,
+            warning: prepared.warning,
+            insertion_detail: None,
+            app_name: context.app_name,
+            mode: request_mode,
+        };
+        result.save_history(&storage, &config, duration);
+        Ok::<_, DictationError>((
+            result,
             config.auto_insert && prepared.may_insert,
             context.warning,
         ))
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .unwrap_or_else(|error| Err(error.to_string().into()));
     let (mut result, auto_insert, capture_warning) = match processed {
         Ok(processed) => processed,
         Err(error) => {
@@ -622,13 +651,20 @@ async fn complete_dictation(
                 let _insertion_guard = insertion_guard;
                 macos_input::insert_text(token, &text)
             })
-            .await?
+            .await
             {
-                Ok(()) => {
+                Ok(Ok(())) => {
                     result.inserted = true;
                     result.paste_posted = true;
                 }
                 Err(error) => {
+                    // The dispatcher may have lost the reply after posting the paste.
+                    let _ = on_main(&app, move || macos_input::cancel_target(token)).await;
+                    result.insertion_detail = Some(error);
+                    result.insertion_unknown = true;
+                    result.warn("無法確認自動輸入結果。請先檢查原本輸入位置，再決定是否貼上。");
+                }
+                Ok(Err(error)) => {
                     result.paste_posted = error.may_have_inserted;
                     result.insertion_detail = Some(error.error.message);
                     let message = if error.may_have_inserted {
@@ -636,14 +672,11 @@ async fn complete_dictation(
                     } else {
                         "未能自動輸入；轉錄已保留，可以手動複製。"
                     };
-                    result.warning = Some(match result.warning.take() {
-                        Some(previous) => format!("{previous} {message}"),
-                        None => message.into(),
-                    });
+                    result.warn(message);
                 }
             }
         } else {
-            result.warning = Some(format!(
+            result.warn(&format!(
                 "未能自動輸入：{}。轉錄已保留，可以手動複製。",
                 capture_warning
                     .unwrap_or_else(|| "請先啟用輔助使用，再喺目標輸入欄開始錄音".into())
@@ -1149,6 +1182,7 @@ pub fn run() {
                 main_focused,
                 config_lock: Arc::new(tokio::sync::Mutex::new(())),
                 target: Mutex::new(None),
+                pending_recordings: PendingRecordings::default(),
                 fn_shortcut: Mutex::new(None),
                 fn_error: Mutex::new(None),
                 update_gate: updater::ActivityGate::default(),
@@ -1180,6 +1214,8 @@ pub fn run() {
             stop_recording,
             test_microphone,
             complete_dictation,
+            retry_transcription,
+            dismiss_interrupted,
             cancel_recording,
             get_insertion_status,
             test_insertion,

@@ -58,7 +58,7 @@ export interface HistoryReceipt {
 export interface DictationResult {
   history: HistoryReceipt | null;
   text: string; raw_text: string; inserted: boolean; paste_posted?: boolean;
-  warning?: string; insertion_detail?: string;
+  warning?: string; insertion_detail?: string; insertion_unknown?: boolean;
   app_name: string; mode: string;
 }
 export interface InsertionStatus { trusted: boolean; post_event: boolean; target_app?: string }

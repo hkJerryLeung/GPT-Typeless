@@ -56,8 +56,15 @@ impl TranscribeClient {
         })
     }
 
-    pub fn transcribe(&self, path: &Path) -> Result<TranscribeResult, String> {
-        let audio = std::fs::read(path).map_err(|e| format!("無法讀取錄音: {e}"))?;
+    #[cfg(test)]
+    fn transcribe(&self, path: &Path) -> Result<TranscribeResult, String> {
+        self.transcribe_file(File::open(path).unwrap(), path)
+    }
+
+    pub fn transcribe_file(&self, mut file: File, path: &Path) -> Result<TranscribeResult, String> {
+        let mut audio = Vec::new();
+        file.read_to_end(&mut audio)
+            .map_err(|e| format!("無法讀取錄音: {e}"))?;
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -133,14 +140,14 @@ fn status_message(status: StatusCode) -> String {
 
 pub fn transcribe_openai(
     model: &str,
-    path: &Path,
+    file: File,
     key: &str,
     seconds: f64,
 ) -> Result<Metered<String>, String> {
     transcribe_openai_at(
         &format!("{OPENAI_BASE_URL}/audio/transcriptions"),
         model,
-        path,
+        file,
         key,
         seconds,
     )
@@ -149,14 +156,13 @@ pub fn transcribe_openai(
 fn transcribe_openai_at(
     url: &str,
     model: &str,
-    path: &Path,
+    file: File,
     key: &str,
     seconds: f64,
 ) -> Result<Metered<String>, String> {
     if key.is_empty() {
         return Err("請先喺設定輸入 OpenAI API 金鑰".into());
     }
-    let file = File::open(path).map_err(|error| format!("無法讀取錄音: {error}"))?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     if size > OPENAI_MAX_AUDIO_BYTES {
         return Err(openai_status_message(StatusCode::PAYLOAD_TOO_LARGE));
@@ -199,7 +205,7 @@ fn transcribe_openai_at(
 pub fn transcribe_gemini(
     provider: &ProviderConfig,
     model: &str,
-    path: &Path,
+    file: File,
     key: &str,
 ) -> Result<Metered<String>, String> {
     let mut speech = provider.clone();
@@ -210,7 +216,6 @@ pub fn transcribe_gemini(
         url.set_path("/v1beta/interactions");
     }
     let mut headers = text_ai::api_headers("gemini", key)?;
-    let file = File::open(path).map_err(|error| format!("無法讀取錄音：{error}"))?;
     let mut audio = Vec::new();
     file.take(GEMINI_MAX_AUDIO_BYTES + 1)
         .read_to_end(&mut audio)
@@ -384,7 +389,14 @@ mod tests {
     fn openai_transcription_sends_multipart_audio_without_chatgpt_headers() {
         let (url, server) = mock_server("200 OK", r#"{"text":"廣東話測試"}"#);
         let path = sample_file("openai");
-        let reply = transcribe_openai_at(&url, "whisper-1", &path, "sk-test-audio", 30.0).unwrap();
+        let reply = transcribe_openai_at(
+            &url,
+            "whisper-1",
+            File::open(&path).unwrap(),
+            "sk-test-audio",
+            30.0,
+        )
+        .unwrap();
         assert_eq!(reply.output.unwrap(), "廣東話測試");
         assert_eq!(reply.usage.estimated_usd, Some(0.003));
         let request = server.join().unwrap();
@@ -405,7 +417,7 @@ mod tests {
         let error = transcribe_openai_at(
             &url,
             OPENAI_TRANSCRIPTION_MODEL,
-            &path,
+            File::open(&path).unwrap(),
             "sk-test-audio",
             1.0,
         )
@@ -428,7 +440,7 @@ mod tests {
         let error = transcribe_openai_at(
             "http://127.0.0.1:1",
             OPENAI_TRANSCRIPTION_MODEL,
-            &path,
+            File::open(&path).unwrap(),
             "sk-test-audio",
             1.0,
         )
@@ -467,7 +479,13 @@ mod tests {
             }))
             .unwrap();
             let path = sample_file(model);
-            let reply = transcribe_gemini(&provider, model, &path, "gemini-fixture-key").unwrap();
+            let reply = transcribe_gemini(
+                &provider,
+                model,
+                File::open(&path).unwrap(),
+                "gemini-fixture-key",
+            )
+            .unwrap();
             std::fs::remove_file(path).unwrap();
             assert_eq!(reply.output.unwrap(), "廣東話測試");
             let request = server.join().unwrap();

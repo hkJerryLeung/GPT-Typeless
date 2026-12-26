@@ -589,6 +589,29 @@ mod tests {
     }
 
     #[test]
+    fn manual_retry_cannot_consume_a_stopped_recording_or_overlap_another_request() {
+        let gate = ActivityGate::default();
+        gate.begin_recording().unwrap().recording_started().unwrap();
+        let stop = gate.begin_stop().unwrap();
+        stop.finished();
+        drop(stop);
+        assert!(gate.begin_standalone_processing().is_err());
+        let processing = gate.begin_processing().unwrap();
+        assert!(gate.begin_standalone_processing().is_err());
+        drop(processing);
+        let retry = gate.begin_standalone_processing().unwrap();
+        let worker = retry.clone();
+        drop(retry);
+        assert!(gate.begin_standalone_processing().is_err());
+        assert!(gate.begin_recording().is_err());
+        assert!(gate.begin_settings_save().is_err());
+        assert!(gate.begin_test().is_err());
+        assert!(matches!(gate.begin_install(), Err(ref error) if error == UPDATE_BUSY));
+        drop(worker);
+        assert!(gate.begin_recording().is_ok());
+    }
+
+    #[test]
     fn network_work_and_microphone_test_do_not_exclude_each_other() {
         let gate = ActivityGate::default();
         let (update, _) = gate.begin_update().unwrap();

@@ -39,6 +39,16 @@ export default function App() {
   const [setupStep, setSetupStep] = useState<SetupStep>("token");
   const setupChecked = useRef(false);
   const [result, setResult] = useState<DictationResult | null>(null);
+  const resultPanel = useRef<HTMLElement>(null);
+  const contentPanel = useRef<HTMLElement>(null);
+  useEffect(() => {
+    // A manual retry removes its own button. Reveal the returned text even
+    // in a short window, without focusing another application.
+    if (result?.mode === "raw" && resultPanel.current) {
+      resultPanel.current.focus({ preventScroll: true });
+      resultPanel.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [result]);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
@@ -46,13 +56,21 @@ export default function App() {
   const saveRef = useRef(false);
   const [reload, setReload] = useState(0);
   const showMain = () => { void invoke("show_main_window").catch(() => {}); };
+  const protectResult = !!result && !result.inserted;
   const dictation = useDictation({ config, ready, mode, recordingBlocked: settingsTab !== null || setupOpen || saving || collectionActive, fnAvailable: !!fnStatus?.enabled && fnStatus.available, onModeChange: setMode,
+    protectResult,
     onTranslationLanguageChange: async language => { await invoke("set_translation_language", { language }); setCurrentConfig({ ...configRef.current, translation_language: language }); },
     onError: setError, onMissingTranscriptionCredential: () => { setSetupStep("token"); setSetupOpen(true); showMain(); },
     onResult: value => { setResult(value); setPage("home"); }, onHistoryRefresh: refreshHistory,
   });
+  useEffect(() => {
+    // The record button can be below the fold. A new failure or closing a
+    // recovered result should put the remaining manual choices back in view.
+    if (page !== "home" || !contentPanel.current || !dictation.interrupted.length) return;
+    if (dictation.status === "error" || (dictation.status === "done" && !result)) contentPanel.current.scrollTop = 0;
+  }, [page, dictation.interrupted, dictation.status, result]);
   // An uninserted result remains in memory until the user dismisses it.
-  const updateIdle = ready && !dictation.busy && !saving && !collectionActive && settingsTab === null && !setupOpen && (!result || result.inserted);
+  const updateIdle = ready && !dictation.busy && !dictation.interrupted.length && !saving && !collectionActive && settingsTab === null && !setupOpen && (!result || result.inserted);
   const updater = useUpdater({ enabled: config.auto_update_enabled, ready, idle: updateIdle,
     acquire: () => updateIdle && !saveRef.current && dictation.lockForUpdate(), release: dictation.unlockAfterUpdate });
   const setCurrentConfig = (value: AppConfig) => { configRef.current = value; setConfig(value); };
@@ -147,6 +165,7 @@ export default function App() {
   const searchReady = supportsWebSearch(config);
   const speechReady = transcriptionReady(config);
   const apiTranscription = config.transcription_service !== "chatgpt";
+  const speechService = { chatgpt: "ChatGPT", openai: "OpenAI API", gemini: "Gemini API" }[config.transcription_service];
   const webTokenExpired = !apiTranscription && error.includes("ChatGPT Token 已失效（401）");
   const fnReady = config.fn_shortcut_enabled && fnStatus?.enabled && fnStatus.available;
   const fnShortcuts: Partial<Record<DictationMode, string>> = { dictate: "Fn", translate: "Fn+Shift", ask: "Fn+Space" };
@@ -160,6 +179,8 @@ export default function App() {
     return { wordCount, duration };
   }, [history]);
   const disabled = !ready || saving || dictation.busy || updater.phase === "installing";
+  const mayHavePasted = result?.insertion_unknown || result?.paste_posted;
+  const showManualHint = result && !result.inserted && !mayHavePasted && result.mode !== "ask";
   const statusLabels = { idle: "就緒", starting: "啟動中", recording: "錄音中", processing: "處理中", done: "已完成", error: "需要留意" };
 
   return <>
@@ -168,7 +189,7 @@ export default function App() {
         <nav className="main-navigation" aria-label="主要導覽">{navigation.map(([id, Icon, label]) => <button key={id} className={page === id ? "selected" : ""} aria-current={page === id ? "page" : undefined} onClick={() => setPage(id)}><Icon size={18} />{label}</button>)}</nav>
         <div className="sidebar-bottom"><div className="sidebar-state"><span className={`status-dot ${dictation.status}`} /><span className="status-text">{dictation.testing ? "麥克風測試中" : ready && !speechReady ? "尚未設定" : statusLabels[dictation.status]}</span></div><button className="sidebar-settings" id="open-settings" disabled={!ready || dictation.busy || saving} onClick={() => openSettings()}><Settings2 size={18} /><span>設定</span></button><button className="sidebar-setup" disabled={!ready || dictation.busy || saving} onClick={() => openSetup()}>設定教學 <ChevronRight size={13} /></button><small>GPT-Typeless v1.3.5</small></div>
       </aside>
-      <main className={`app-content ${page === "home" ? "home-page" : ""}`} id="main-content">
+      <main ref={contentPanel} className={`app-content ${page === "home" ? "home-page" : ""}`} id="main-content">
         <div className="content-drag" data-tauri-drag-region />
         {error && <div className="error-banner" role="alert">
           <p className="error-message">{error}</p>
@@ -178,9 +199,27 @@ export default function App() {
           </div>}
           <button className="icon-button" aria-label="關閉錯誤訊息" onClick={() => setError("")}><X size={16} /></button>
         </div>}
+        {page !== "home" && dictation.interrupted.length > 0 && <div className="setup-needed" role="status">
+          <span>有 {dictation.interrupted.length} 段錄音未完成轉錄。</span>
+          <button className="text-button" disabled={disabled || collectionActive} onClick={() => setPage("home")}>在首頁查看</button>
+        </div>}
         {!ready && <div className="loading-panel" role="status">正在載入本機設定… <button className="text-button" onClick={() => setReload(value => value + 1)}>重新載入</button></div>}
         {page === "home" && <>
           <header className="home-heading"><h1>動口，就能完成。</h1><p>讓想法直接成為文字。</p></header>
+          {dictation.interrupted.length > 0 && <section className="interrupted-recordings" aria-label="未完成的轉錄">
+            <h2>未完成的轉錄</h2>
+            <p id="retry-service">重試會將錄音傳至 {speechService}，可能另行計費。只取回原文，不會自動輸入。</p>
+            {protectResult && <p>請先複製需要的文字並關閉目前的結果。</p>}
+            <ul>{dictation.interrupted.map((row, index) =>
+              <li key={row.recordingId}>
+                <span id={`retry-${index}`}>{modes.find(item => item.id === row.mode)?.title} · {new Date(row.endedAt).toLocaleString("zh-HK", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })} · {formatDuration(row.duration)}</span>
+                <div>
+                  <button className="button subtle" title="關閉提示，保留本機錄音" aria-describedby={`retry-${index}`} disabled={disabled} onClick={() => dictation.dismissInterrupted(row)}>略過</button>
+                  <button className="button" aria-describedby={`retry-${index} retry-service`} disabled={disabled || protectResult} onClick={() => void dictation.retryTranscription(row)}>重試轉錄</button>
+                </div>
+              </li>
+            )}</ul>
+          </section>}
           {updater.phase === "ready" && <div className="setup-needed" role="status"><span>{!updateIdle ? "更新已下載，請先完成目前工作。" : config.auto_update_enabled ? "更新已下載，閒置時會自動安裝。" : "更新已下載。"}</span><button className="button" disabled={!updateIdle} onClick={() => void updater.install()}>立即安裝</button></div>}
           <div className="home-layout"><div className="home-primary">
             {ready && !speechReady && <div className="setup-needed"><span>先完成設定，就可以開始語音輸入。</span><button className="button" disabled={disabled} onClick={() => openSetup()}>開始設定 <ChevronRight size={14} /></button></div>}
@@ -189,8 +228,22 @@ export default function App() {
               {needsAI && !provider && <div className="dependency-note">此模式需要 AI 服務與金鑰。未設定時會保留原文。<button disabled={disabled} className="text-button" onClick={() => openSettings("providers")}>設定 AI <ChevronRight size={13} /></button></div>}
               <div className="recording-actions"><div><p className="status-message" role="status">{dictation.message || (fnReady && mode !== "edit" ? "Fn 快捷鍵按一下開始，再按一下完成。" : config.shortcut_behavior === "hold" ? "按住快捷鍵說話，鬆開完成。" : "按一下快捷鍵開始，再按一下完成。")}</p>{(dictation.status === "recording" || dictation.status === "processing") && <span className="recording-time">{formatDuration(dictation.elapsed)}</span>}</div><div className="record-buttons">{(dictation.status === "starting" || dictation.recording) && <button className="icon-button cancel-recording" aria-label="取消錄音" onClick={() => void dictation.cancelRecording()}><X size={18} /></button>}<button className={`button primary record-btn ${dictation.recording ? "recording" : ""}`} disabled={dictation.recordDisabled || saving} aria-pressed={dictation.recording} onClick={() => { setNotice(""); dictation.recordClick(); }}>{dictation.recording ? <Square size={14} fill="currentColor" /> : <Mic size={16} />}{dictation.recording ? "完成" : dictation.status === "starting" ? "啟動中…" : dictation.status === "processing" ? "處理中…" : "開始說話"}</button></div></div>
             </section>
-            {result && <section className={`result-card ${result.mode === "ask" ? "answer-card" : ""}`} aria-label={result.mode === "ask" ? "AI 回答" : "語音輸入結果"}><header><div>{result.mode === "ask" ? <MessageCircle size={17} /> : result.inserted ? <Check size={17} /> : <CornerDownLeft size={17} />}<h2>{result.mode === "ask" ? "AI 回答" : result.inserted ? "已插入文字" : result.paste_posted ? "已送出文字" : "文字已準備好"}</h2></div><button className="button subtle copy-result-btn" onClick={() => void copyText(result.text)}><Copy size={15} />複製</button><button className="icon-button" aria-label="關閉結果" onClick={() => setResult(null)}><X size={16} /></button></header><p className="transcription-content" tabIndex={0}>{result.mode === "ask" ? <AnswerText text={result.text} onError={setError} /> : result.text}</p>{result.warning && <p className={`result-warning ${result.paste_posted && !result.inserted ? "paste-unconfirmed" : ""}`}>{result.warning}</p>}{result.insertion_detail && <details><summary>自動輸入詳情</summary><p>{result.insertion_detail}</p></details>}{!result.inserted && !result.paste_posted && result.mode !== "ask" && <p className="hint">可複製後切換到輸入位置，按 ⌘V 貼上。</p>}{result.raw_text && result.raw_text !== result.text && <details><summary>辨識原文</summary><p>{result.raw_text}</p></details>}</section>}
-            {result?.warning && !result.inserted && !result.paste_posted && result.mode !== "ask" && config.auto_insert && permission && (!permission.trusted || !permission.post_event) && <div className="result-permission"><span>開啟權限後，可以自動輸入到其他 App。</span><button className="button" disabled={disabled} onClick={() => openSetup("permission")}>設定自動輸入權限 <ChevronRight size={14} /></button></div>}
+            {result && <section ref={resultPanel} tabIndex={-1} className={`result-card ${result.mode === "ask" ? "answer-card" : ""}`} aria-label={result.mode === "ask" ? "AI 回答" : "語音輸入結果"}>
+              <header>
+                <div>
+                  {result.mode === "ask" ? <MessageCircle size={17} /> : result.inserted ? <Check size={17} /> : <CornerDownLeft size={17} />}
+                  <h2>{result.mode === "ask" ? "AI 回答" : result.inserted ? "已插入文字" : result.insertion_unknown ? "請確認輸入結果" : result.paste_posted ? "已送出文字" : "文字已準備好"}</h2>
+                </div>
+                <button className="button subtle copy-result-btn" onClick={() => void copyText(result.text)}><Copy size={15} />複製</button>
+                <button className="icon-button" aria-label="關閉結果" onClick={() => setResult(null)}><X size={16} /></button>
+              </header>
+              <p className="transcription-content" tabIndex={0}>{result.mode === "ask" ? <AnswerText text={result.text} onError={setError} /> : result.text}</p>
+              {result.warning && <p className={`result-warning ${mayHavePasted && !result.inserted ? "paste-unconfirmed" : ""}`}>{result.warning}</p>}
+              {result.insertion_detail && <details><summary>自動輸入詳情</summary><p>{result.insertion_detail}</p></details>}
+              {showManualHint && <p className="hint">可複製後切換到輸入位置，按 ⌘V 貼上。</p>}
+              {result.raw_text && result.raw_text !== result.text && <details><summary>辨識原文</summary><p>{result.raw_text}</p></details>}
+            </section>}
+            {result?.warning && showManualHint && result.mode !== "raw" && config.auto_insert && permission && (!permission.trusted || !permission.post_event) && <div className="result-permission"><span>開啟權限後，可以自動輸入到其他 App。</span><button className="button" disabled={disabled} onClick={() => openSetup("permission")}>設定自動輸入權限 <ChevronRight size={14} /></button></div>}
             <section className="make-it-yours"><h2>照你的方式書寫</h2><div className="usecase-grid"><button disabled={!ready || dictation.busy} onClick={() => setPage("dictionary")}><BookOpen /><strong>專有名詞</strong><span>設定名稱與常見辨識別名。</span><ChevronRight size={14} /></button><button disabled={!ready || dictation.busy} onClick={() => setPage("snippets")}><TextQuote /><strong>常用短語</strong><span>用一句話展開一段文字。</span><ChevronRight size={14} /></button><button disabled={disabled} onClick={() => openSettings("personalization")}><SlidersHorizontal /><strong>你的語氣</strong><span>為不同應用程式調整寫法。</span><ChevronRight size={14} /></button></div></section>
           </div><aside className="home-secondary"><section className="usage-panel"><h2>本機記錄</h2><div><Clock3 size={18} /><strong>{formatDuration(duration)}</strong><span>錄音時長</span></div><div><AudioLines size={18} /><strong>{wordCount.toLocaleString("zh-Hant")}</strong><span>文字字元</span></div><div><TextQuote size={18} /><strong>{history.length}</strong><span>筆記錄</span></div><p>依目前保留的歷史計算</p></section><section className="insertion-panel"><div><ShieldCheck size={18} /><h2>自動插入</h2><Toggle checked={config.auto_insert} disabled={disabled} label="自動插入文字" onChange={value => void change({ auto_insert: value })} /></div><p>{!config.auto_insert ? "完成後手動複製文字。" : permission?.trusted && permission.post_event ? "文字會回到原來的輸入位置。" : permission ? "需要控制其他 App 權限。" : "尚未確認控制其他 App 權限。"}</p>{config.auto_insert && <button className="text-button" disabled={disabled} onClick={() => openSetup("permission")}>{permission?.trusted && permission.post_event ? "查看權限" : "設定權限"} <ChevronRight size={13} /></button>}</section><section className="ai-summary"><AudioLines size={16} /><span>{provider ? provider.name : "AI 尚未啟用"}</span><button className="icon-button" aria-label="設定 AI 服務" disabled={disabled} onClick={() => openSettings("providers")}><Settings2 size={15} /></button></section></aside></div>
         </>}

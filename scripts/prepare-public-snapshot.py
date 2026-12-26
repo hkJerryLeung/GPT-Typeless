@@ -125,6 +125,7 @@ src-tauri/src/microphone.rs
 src-tauri/src/model-prices.json
 src-tauri/src/models.rs
 src-tauri/src/recording_shortcut.rs
+src-tauri/src/recovery.rs
 src-tauri/src/setup_drag.rs
 src-tauri/src/single_key_shortcut.rs
 src-tauri/src/storage.rs

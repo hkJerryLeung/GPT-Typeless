@@ -28,6 +28,14 @@ Model dropdowns show standard USD rates where available. **Usage & costs** estim
 
 Recording, completed-audio transcription, text polish, and insertion still happen in sequence. Faster polish does not remove the transcription wait.
 
+## Recover an interrupted transcription
+
+If speech recognition fails and the recording is still available, **Home → 未完成的轉錄** lists the recording time, mode and duration. Check the displayed service before choosing **重試轉錄**. This sends the recording again to the currently selected speech service and may incur another charge. You can update an expired token or switch services first.
+
+A retry returns only the raw transcript. It leaves the clipboard untouched and skips automatic insertion, editing, translation, AI polish, Ask and web search. The original selection and target are discarded. Review the recovered text, then copy it yourself. If local history is enabled, a successful nonempty transcript is saved once. Empty recognition results never trigger an AI text request.
+
+Choose **略過** to dismiss an offer without deleting its WAV. Offers last for the current app session. Quitting clears the list and the existing recording retention rules still apply. An outstanding offer pauses automatic installation of downloaded updates. A changed or missing recording cannot be retried through the list.
+
 ## Local vocabulary and history
 
 Search covers all pages, including aliases, snippet contents, raw transcripts and app names. Select all includes every matching vocabulary or snippet entry across pages. Changing the search clears the selection. Review the selected count before confirming a bulk deletion.
