@@ -161,6 +161,37 @@ pub struct TranscriptionHistory {
     pub app_name: String,
 }
 
+#[derive(Serialize)]
+pub struct HistorySnapshot {
+    pub entries: Vec<TranscriptionHistory>,
+    pub version: String,
+}
+
+// Only the metadata is needed to prepend a result already held by the UI.
+#[derive(Serialize)]
+pub struct HistoryReceipt {
+    id: String,
+    timestamp: i64,
+    duration: u64,
+    previous_version: String,
+    version: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum HistoryMutation {
+    Saved { version: String },
+    Changed { current: HistorySnapshot },
+}
+
+// Local cache validator only. This is not a signature or an authorization check.
+fn history_version(bytes: &[u8]) -> String {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut state = DefaultHasher::new();
+    state.write(bytes);
+    format!("{:016x}", state.finish())
+}
+
 fn available_history_id(base: String, used: &HashSet<String>) -> String {
     if !used.contains(&base) {
         return base;
@@ -395,11 +426,16 @@ impl Storage {
         atomic_write(&path, &bytes)
     }
 
-    pub fn history(&self) -> Result<Vec<TranscriptionHistory>, String> {
+    #[cfg(test)]
+    fn history(&self) -> Result<Vec<TranscriptionHistory>, String> {
+        Ok(self.history_snapshot()?.entries)
+    }
+
+    pub fn history_snapshot(&self) -> Result<HistorySnapshot, String> {
         let path = self.directory.join("history.json");
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => b"[]".to_vec(),
             Err(error) => return Err(error.to_string()),
         };
         let mut history: Vec<TranscriptionHistory> =
@@ -418,11 +454,15 @@ impl Storage {
                 }
             }
         }
-        Ok(history)
+        Ok(HistorySnapshot {
+            entries: history,
+            version: history_version(&bytes),
+        })
     }
 
     pub fn add_history(&self, text: String, duration: u64) -> Result<(), String> {
         self.add_dictation_history(text, String::new(), "raw".into(), String::new(), duration)
+            .map(|_| ())
     }
 
     pub fn add_dictation_history(
@@ -432,15 +472,19 @@ impl Storage {
         mode: String,
         app_name: String,
         duration: u64,
-    ) -> Result<(), String> {
+    ) -> Result<HistoryReceipt, String> {
         let _guard = self.lock_file("history.lock")?;
-        let mut history = self.history()?;
+        let HistorySnapshot {
+            mut entries,
+            version: previous_version,
+        } = self.history_snapshot()?;
         let timestamp = chrono::Utc::now().timestamp_millis();
-        let ids = history.iter().map(|row| row.id.clone()).collect();
-        history.insert(
+        let ids = entries.iter().map(|row| row.id.clone()).collect();
+        let id = available_history_id(timestamp.to_string(), &ids);
+        entries.insert(
             0,
             TranscriptionHistory {
-                id: available_history_id(timestamp.to_string(), &ids),
+                id: id.clone(),
                 text,
                 duration,
                 timestamp,
@@ -449,8 +493,15 @@ impl Storage {
                 app_name,
             },
         );
-        history.truncate(1000);
-        self.write_history(&history)
+        entries.truncate(1000);
+        let version = self.write_history(&entries)?;
+        Ok(HistoryReceipt {
+            id,
+            timestamp,
+            duration,
+            previous_version,
+            version,
+        })
     }
 
     pub fn provider_key(&self, id: &str) -> Result<String, String> {
@@ -481,32 +532,60 @@ impl Storage {
         }
     }
 
-    pub fn update_history(&self, id: &str, text: String) -> Result<(), String> {
+    fn modify_history(
+        &self,
+        expected: &str,
+        apply: impl FnOnce(&mut Vec<TranscriptionHistory>) -> Result<(), String>,
+    ) -> Result<HistoryMutation, String> {
         let _guard = self.lock_file("history.lock")?;
-        let mut history = self.history()?;
-        let item = history
-            .iter_mut()
-            .find(|item| item.id == id)
-            .ok_or("搵唔到記錄")?;
-        item.text = text;
-        self.write_history(&history)
+        let mut current = self.history_snapshot()?;
+        if current.version != expected {
+            return Ok(HistoryMutation::Changed { current });
+        }
+        apply(&mut current.entries)?;
+        Ok(HistoryMutation::Saved {
+            version: self.write_history(&current.entries)?,
+        })
     }
 
-    pub fn delete_history(&self, id: &str) -> Result<(), String> {
-        let _guard = self.lock_file("history.lock")?;
-        let mut history = self.history()?;
-        history.retain(|item| item.id != id);
-        self.write_history(&history)
+    pub fn update_history(
+        &self,
+        expected: &str,
+        id: &str,
+        text: String,
+    ) -> Result<HistoryMutation, String> {
+        self.modify_history(expected, |history| {
+            let item = history
+                .iter_mut()
+                .find(|item| item.id == id)
+                .ok_or("搵唔到記錄")?;
+            item.text = text;
+            Ok(())
+        })
     }
 
-    pub fn clear_history(&self) -> Result<(), String> {
-        let _guard = self.lock_file("history.lock")?;
-        self.write_history(&[])
+    pub fn delete_history(&self, expected: &str, id: &str) -> Result<HistoryMutation, String> {
+        self.modify_history(expected, |history| {
+            let position = history
+                .iter()
+                .position(|row| row.id == id)
+                .ok_or("搵唔到記錄")?;
+            history.remove(position);
+            Ok(())
+        })
     }
 
-    fn write_history(&self, history: &[TranscriptionHistory]) -> Result<(), String> {
+    pub fn clear_history(&self, expected: &str) -> Result<HistoryMutation, String> {
+        self.modify_history(expected, |history| {
+            history.clear();
+            Ok(())
+        })
+    }
+
+    fn write_history(&self, history: &[TranscriptionHistory]) -> Result<String, String> {
         let bytes = serde_json::to_vec(history).map_err(|e| e.to_string())?;
-        atomic_write(&self.directory.join("history.json"), &bytes)
+        atomic_write(&self.directory.join("history.json"), &bytes)?;
+        Ok(history_version(&bytes))
     }
 }
 
@@ -872,6 +951,101 @@ mod tests {
     }
 
     #[test]
+    fn receipts_link_only_committed_snapshots_and_never_repeat_dictation_text() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpttypeless-history-receipt-{}",
+            std::process::id()
+        ));
+        let storage = Storage::new(dir.clone()).unwrap();
+        let initial = storage.history_snapshot().unwrap();
+        let receipt = storage
+            .add_dictation_history(
+                "剪輯作品".into(),
+                "private raw".into(),
+                "ask".into(),
+                "Fixture App".into(),
+                17,
+            )
+            .unwrap();
+        let saved = storage.history_snapshot().unwrap();
+        assert_eq!(receipt.previous_version, initial.version);
+        assert_eq!(receipt.version, saved.version);
+        assert_ne!(saved.version, initial.version);
+        let row = &saved.entries[0];
+        assert_eq!(receipt.id, row.id);
+        assert_eq!(receipt.timestamp, row.timestamp);
+        assert_eq!(receipt.duration, row.duration);
+        let serialized = serde_json::to_string(&receipt).unwrap();
+        assert!(serialized.len() < 200);
+        for value in ["剪輯作品", "private raw", "Fixture App"] {
+            assert!(!serialized.contains(value));
+        }
+        let blocked = dir.join("history.json.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(storage.add_history("must not appear".into(), 1).is_err());
+        assert_eq!(storage.history_snapshot().unwrap().version, saved.version);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_history_edit_delete_and_clear_return_current_rows_without_writing() {
+        let dir =
+            std::env::temp_dir().join(format!("gpttypeless-history-stale-{}", std::process::id()));
+        let first = Storage::new(dir.clone()).unwrap();
+        let other = Storage::new(dir.clone()).unwrap();
+        first.add_history("first".into(), 1).unwrap();
+        let before = first.history_snapshot().unwrap();
+        let id = &before.entries[0].id;
+        let changed = other
+            .update_history(&before.version, id, "concurrent edit".into())
+            .unwrap();
+        let HistoryMutation::Saved { version } = changed else {
+            panic!("expected accepted edit")
+        };
+        assert_ne!(before.version, version);
+        for mutation in [
+            first.update_history(&before.version, id, "overwrite".into()),
+            first.delete_history(&before.version, id),
+            first.clear_history(&before.version),
+        ] {
+            let HistoryMutation::Changed { current } = mutation.unwrap() else {
+                panic!("expected conflict")
+            };
+            assert_eq!(current.version, version);
+            assert_eq!(current.entries[0].text, "concurrent edit");
+        }
+        other.add_history("new item".into(), 1).unwrap();
+        assert!(matches!(
+            first.clear_history(&version).unwrap(),
+            HistoryMutation::Changed { .. }
+        ));
+        let latest = first.history_snapshot().unwrap();
+        assert_eq!(latest.entries.len(), 2);
+        assert!(matches!(
+            first.delete_history(&latest.version, id).unwrap(),
+            HistoryMutation::Saved { .. }
+        ));
+        assert_eq!(other.history().unwrap()[0].text, "new item");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn corrupt_history_is_not_overwritten_by_append_or_stale_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpttypeless-history-corrupt-{}",
+            std::process::id()
+        ));
+        let storage = Storage::new(dir.clone()).unwrap();
+        let path = dir.join("history.json");
+        let version = storage.history_snapshot().unwrap().version;
+        fs::write(&path, b"[").unwrap();
+        assert!(storage.clear_history(&version).is_err());
+        assert!(storage.add_history("test".into(), 1).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"[");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn independent_history_writers_keep_every_successful_record() {
         let dir = std::env::temp_dir().join(format!(
             "gpttypeless-history-parallel-{}",
@@ -943,9 +1117,15 @@ mod tests {
         assert_ne!(rows[1].id, rows[0].id);
         assert_ne!(rows[1].id, rows[2].id);
         storage
-            .update_history(&rows[1].id, "edited".into())
+            .update_history(
+                &storage.history_snapshot().unwrap().version,
+                &rows[1].id,
+                "edited".into(),
+            )
             .unwrap();
-        storage.delete_history(&rows[0].id).unwrap();
+        storage
+            .delete_history(&storage.history_snapshot().unwrap().version, &rows[0].id)
+            .unwrap();
         let reloaded = Storage::new(dir.clone()).unwrap().history().unwrap();
         fs::remove_dir_all(dir).unwrap();
         assert_eq!(reloaded.len(), 2);
@@ -965,7 +1145,9 @@ mod tests {
         let reloaded = Storage::new(dir.clone()).unwrap();
         assert_eq!(reloaded.history().unwrap().len(), 7);
         assert_eq!(reloaded.history().unwrap()[0].text, "test 6");
-        storage.clear_history().unwrap();
+        storage
+            .clear_history(&storage.history_snapshot().unwrap().version)
+            .unwrap();
         assert!(reloaded.history().unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
     }

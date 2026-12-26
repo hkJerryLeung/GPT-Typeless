@@ -20,7 +20,7 @@ use audio::{AudioDevice, AudioManager, StopRecordingResult};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use storage::{AppConfig, Storage, TranscriptionHistory};
+use storage::{AppConfig, HistoryMutation, HistoryReceipt, HistorySnapshot, Storage};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_global_shortcut::ShortcutState;
 
@@ -447,21 +447,42 @@ async fn cleanup_old_recordings(
     Ok(format!("已清理 {count} 個舊錄音檔案"))
 }
 
+async fn history_io<T: Send + 'static>(
+    state: &AppState,
+    task: impl FnOnce(Storage) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || task(storage))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
-fn get_transcription_history(
+async fn get_transcription_history(state: State<'_, AppState>) -> Result<HistorySnapshot, String> {
+    history_io(&state, |storage| storage.history_snapshot()).await
+}
+
+#[tauri::command]
+async fn delete_history_item(
+    id: String,
+    expected_version: String,
     state: State<'_, AppState>,
-) -> Result<Vec<TranscriptionHistory>, String> {
-    state.storage.history()
+) -> Result<HistoryMutation, String> {
+    history_io(&state, move |storage| {
+        storage.delete_history(&expected_version, &id)
+    })
+    .await
 }
 
 #[tauri::command]
-fn delete_history_item(id: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.storage.delete_history(&id)
-}
-
-#[tauri::command]
-fn clear_all_history(state: State<'_, AppState>) -> Result<(), String> {
-    state.storage.clear_history()
+async fn clear_all_history(
+    expected_version: String,
+    state: State<'_, AppState>,
+) -> Result<HistoryMutation, String> {
+    history_io(&state, move |storage| {
+        storage.clear_history(&expected_version)
+    })
+    .await
 }
 
 #[derive(Default)]
@@ -502,6 +523,7 @@ fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
 
 #[derive(Serialize)]
 struct DictationResult {
+    history: Option<HistoryReceipt>,
     text: String,
     raw_text: String,
     inserted: bool,
@@ -547,22 +569,27 @@ async fn complete_dictation(
             &storage,
         );
         let mut warning = prepared.warning;
+        let mut history = None;
         if config.history_enabled && !prepared.text.trim().is_empty() {
-            if let Err(error) = storage.add_dictation_history(
+            match storage.add_dictation_history(
                 prepared.text.clone(),
                 raw_text.clone(),
                 request_mode.clone(),
                 context.app_name.clone(),
                 duration,
             ) {
-                warning = Some(format!(
-                    "{} 歷史記錄未能儲存：{error}",
-                    warning.unwrap_or_default()
-                ));
+                Ok(receipt) => history = Some(receipt),
+                Err(error) => {
+                    warning = Some(format!(
+                        "{} 歷史記錄未能儲存：{error}",
+                        warning.unwrap_or_default()
+                    ))
+                }
             }
         }
         Ok::<_, String>((
             DictationResult {
+                history,
                 text: prepared.text,
                 raw_text,
                 inserted: false,
@@ -797,8 +824,16 @@ async fn process_text(
 }
 
 #[tauri::command]
-fn update_history_item(id: String, text: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.storage.update_history(&id, text)
+async fn update_history_item(
+    id: String,
+    text: String,
+    expected_version: String,
+    state: State<'_, AppState>,
+) -> Result<HistoryMutation, String> {
+    history_io(&state, move |storage| {
+        storage.update_history(&expected_version, &id, text)
+    })
+    .await
 }
 
 #[derive(Clone, Serialize, Deserialize)]

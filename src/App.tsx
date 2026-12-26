@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AudioLines, BookOpen, Check, ChevronRight, Clock3, Copy, CornerDownLeft, FilePenLine, Home, Languages, MessageCircle, Mic, Receipt, Settings2, ShieldCheck, SlidersHorizontal, Square, TextQuote, X } from "lucide-react";
-import { activeProvider, defaultConfig, formatDuration, languageOptions, normalizeConfig, OPENAI_DIRECT_PROVIDER_ID, prepareConfig, redactApiKeys, speechProvider, storeProvider, supportsWebSearch, transcriptionReady, withTranscriptionService, type AppConfig, type AudioDevice, type DictationMode, type DictationResult, type FnStatus, type InsertionStatus, type ModelCatalog, type TranscriptionHistory, type TranscriptionService } from "./types";
+import { activeProvider, defaultConfig, formatDuration, languageOptions, normalizeConfig, OPENAI_DIRECT_PROVIDER_ID, prepareConfig, redactApiKeys, speechProvider, storeProvider, supportsWebSearch, transcriptionReady, withTranscriptionService, type AppConfig, type AudioDevice, type DictationMode, type DictationResult, type FnStatus, type InsertionStatus, type ModelCatalog, type TranscriptionService } from "./types";
 import { useDictation } from "./hooks/useDictation";
+import { useTranscriptionHistory } from "./hooks/useTranscriptionHistory";
 import { useUpdater } from "./hooks/useUpdater";
 import { AnswerText } from "./components/AnswerText";
 import { Keycaps, Toggle } from "./components/NativeControls";
@@ -29,7 +30,7 @@ export default function App() {
   const [devices, setDevices] = useState<AudioDevice[]>([]);
   const [permission, setPermission] = useState<InsertionStatus | null>(null);
   const [fnStatus, setFnStatus] = useState<FnStatus | null>(null);
-  const [history, setHistory] = useState<TranscriptionHistory[]>([]);
+  const { history, refreshHistory, invalidateReads, deleteHistory, updateHistory, clearHistory } = useTranscriptionHistory();
   const [page, setPage] = useState<Page>("home");
   const [mode, setMode] = useState<DictationMode>("dictate");
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
@@ -41,17 +42,17 @@ export default function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
+  const [collectionActive, setCollectionActive] = useState(false);
   const saveRef = useRef(false);
   const [reload, setReload] = useState(0);
   const showMain = () => { void invoke("show_main_window").catch(() => {}); };
-  const refreshHistory = async () => setHistory(await invoke<TranscriptionHistory[]>("get_transcription_history"));
-  const dictation = useDictation({ config, ready, mode, recordingBlocked: settingsTab !== null || setupOpen || saving, fnAvailable: !!fnStatus?.enabled && fnStatus.available, onModeChange: setMode,
+  const dictation = useDictation({ config, ready, mode, recordingBlocked: settingsTab !== null || setupOpen || saving || collectionActive, fnAvailable: !!fnStatus?.enabled && fnStatus.available, onModeChange: setMode,
     onTranslationLanguageChange: async language => { await invoke("set_translation_language", { language }); setCurrentConfig({ ...configRef.current, translation_language: language }); },
     onError: setError, onMissingTranscriptionCredential: () => { setSetupStep("token"); setSetupOpen(true); showMain(); },
     onResult: value => { setResult(value); setPage("home"); }, onHistoryRefresh: refreshHistory,
   });
   // An uninserted result remains in memory until the user dismisses it.
-  const updateIdle = ready && !dictation.busy && !saving && settingsTab === null && !setupOpen && (!result || result.inserted);
+  const updateIdle = ready && !dictation.busy && !saving && !collectionActive && settingsTab === null && !setupOpen && (!result || result.inserted);
   const updater = useUpdater({ enabled: config.auto_update_enabled, ready, idle: updateIdle,
     acquire: () => updateIdle && !saveRef.current && dictation.lockForUpdate(), release: dictation.unlockAfterUpdate });
   const setCurrentConfig = (value: AppConfig) => { configRef.current = value; setConfig(value); };
@@ -69,8 +70,8 @@ export default function App() {
       }
     }).catch(error => report("無法載入設定：", error));
     void invoke<AudioDevice[]>("list_audio_devices").then(value => { if (!disposed) setDevices(value); }).catch(error => report("無法載入麥克風：", error));
-    void invoke<TranscriptionHistory[]>("get_transcription_history").then(value => { if (!disposed) setHistory(value); }).catch(error => report("無法載入歷史記錄：", error));
-    return () => { disposed = true; };
+    void refreshHistory().catch(error => report("無法載入歷史記錄：", error));
+    return () => { disposed = true; invalidateReads(); };
   }, [reload]);
 
   useEffect(() => {
@@ -140,8 +141,6 @@ export default function App() {
   const enableFn = async () => { await patchConfig({ fn_shortcut_enabled: true }); await requestFnPermission(); };
   const openPermissionSettings = async () => { await invoke("open_accessibility_settings"); };
   const revealRunningApp = async () => { await invoke("reveal_running_app"); };
-  const deleteHistory = async (id: string) => { await invoke("delete_history_item", { id }); setHistory(previous => previous.filter(item => item.id !== id)); };
-  const updateHistory = async (id: string, text: string) => { await invoke("update_history_item", { id, text }); setHistory(previous => previous.map(item => item.id === id ? { ...item, text } : item)); };
   const openSettings = (tab: SettingsTab = "general") => { if (ready && !dictation.busy && !saveRef.current && !dictation.updateLocked()) setSettingsTab(tab); };
   const openSetup = (step: SetupStep = "token") => { if (ready && !dictation.busy && !saveRef.current && !dictation.updateLocked()) { setSettingsTab(null); setSetupStep(step); setSetupOpen(true); } };
   const provider = activeProvider(config);
@@ -195,9 +194,9 @@ export default function App() {
             <section className="make-it-yours"><h2>照你的方式書寫</h2><div className="usecase-grid"><button disabled={!ready || dictation.busy} onClick={() => setPage("dictionary")}><BookOpen /><strong>專有名詞</strong><span>設定名稱與常見辨識別名。</span><ChevronRight size={14} /></button><button disabled={!ready || dictation.busy} onClick={() => setPage("snippets")}><TextQuote /><strong>常用短語</strong><span>用一句話展開一段文字。</span><ChevronRight size={14} /></button><button disabled={disabled} onClick={() => openSettings("personalization")}><SlidersHorizontal /><strong>你的語氣</strong><span>為不同應用程式調整寫法。</span><ChevronRight size={14} /></button></div></section>
           </div><aside className="home-secondary"><section className="usage-panel"><h2>本機記錄</h2><div><Clock3 size={18} /><strong>{formatDuration(duration)}</strong><span>錄音時長</span></div><div><AudioLines size={18} /><strong>{wordCount.toLocaleString("zh-Hant")}</strong><span>文字字元</span></div><div><TextQuote size={18} /><strong>{history.length}</strong><span>筆記錄</span></div><p>依目前保留的歷史計算</p></section><section className="insertion-panel"><div><ShieldCheck size={18} /><h2>自動插入</h2><Toggle checked={config.auto_insert} disabled={disabled} label="自動插入文字" onChange={value => void change({ auto_insert: value })} /></div><p>{!config.auto_insert ? "完成後手動複製文字。" : permission?.trusted && permission.post_event ? "文字會回到原來的輸入位置。" : permission ? "需要控制其他 App 權限。" : "尚未確認控制其他 App 權限。"}</p>{config.auto_insert && <button className="text-button" disabled={disabled} onClick={() => openSetup("permission")}>{permission?.trusted && permission.post_event ? "查看權限" : "設定權限"} <ChevronRight size={13} /></button>}</section><section className="ai-summary"><AudioLines size={16} /><span>{provider ? provider.name : "AI 尚未啟用"}</span><button className="icon-button" aria-label="設定 AI 服務" disabled={disabled} onClick={() => openSettings("providers")}><Settings2 size={15} /></button></section></aside></div>
         </>}
-        {page === "history" && <HistoryPage history={history} enabled={config.history_enabled} busy={disabled} onEnabled={value => patchConfig({ history_enabled: value })} onCopy={copyText} onDelete={deleteHistory} onUpdate={updateHistory} onClear={async () => { await invoke("clear_all_history"); setHistory([]); }} />}
+        {page === "history" && <HistoryPage onActivity={setCollectionActive} history={history} enabled={config.history_enabled} busy={disabled} onEnabled={value => patchConfig({ history_enabled: value })} onCopy={copyText} onDelete={deleteHistory} onUpdate={updateHistory} onClear={clearHistory} />}
         {page === "usage" && <UsagePage visible={ready && settingsTab === null && !setupOpen} />}
-        {(page === "dictionary" || page === "snippets") && <VocabularyPage key={page} kind={page} dictionary={config.dictionary} snippets={config.snippets} busy={disabled} onDictionary={dictionary => patchConfig({ dictionary })} onSnippets={snippets => patchConfig({ snippets })} />}
+        {(page === "dictionary" || page === "snippets") && <VocabularyPage onActivity={setCollectionActive} key={page} kind={page} dictionary={config.dictionary} snippets={config.snippets} busy={disabled} onDictionary={dictionary => patchConfig({ dictionary })} onSnippets={snippets => patchConfig({ snippets })} />}
       </main>
     </div>
     {notice && <div className="toast" role="status"><Check size={15} />{notice}</div>}

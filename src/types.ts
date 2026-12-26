@@ -44,7 +44,19 @@ export interface TranscriptionHistory {
   id: string; text: string; duration: number; timestamp: number;
   raw_text: string; mode: string; app_name: string;
 }
+export interface HistorySnapshot {
+  entries: TranscriptionHistory[];
+  version: string;
+}
+export type HistoryMutation =
+  | { status: "saved"; version: string }
+  | { status: "changed"; current: HistorySnapshot };
+export interface HistoryReceipt {
+  id: string; timestamp: number; duration: number;
+  previous_version: string; version: string;
+}
 export interface DictationResult {
+  history: HistoryReceipt | null;
   text: string; raw_text: string; inserted: boolean; paste_posted?: boolean;
   warning?: string; insertion_detail?: string;
   app_name: string; mode: string;

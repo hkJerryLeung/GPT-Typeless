@@ -3,11 +3,12 @@ import { BookOpen, FileUp, Pencil, Plus, Search, TextQuote, Trash2 } from "lucid
 import type { DictionaryEntry, Snippet } from "../types";
 import { Dialog, EmptyState } from "./NativeControls";
 import { mergeDictionaryTerms, parseDictionaryCsv } from "./dictionaryCsv";
-import { useCollectionPage } from "./CollectionPage";
+import { useCollectionActivity, useCollectionPage } from "./CollectionPage";
 
 const searchKey = (value: string) => value.trim().normalize("NFC").toLocaleLowerCase();
 
 interface Props {
+  onActivity: (active: boolean) => void;
   kind: "dictionary" | "snippets"; dictionary: DictionaryEntry[]; snippets: Snippet[]; busy: boolean;
   onDictionary: (entries: DictionaryEntry[]) => Promise<void>; onSnippets: (snippets: Snippet[]) => Promise<void>;
 }
@@ -29,6 +30,7 @@ export function VocabularyPage(props: Props) {
   const [selected, setSelected] = useState(() => new Set<string>());
   const [confirming, setConfirming] = useState(false);
   const [saving, setSaving] = useState(false);
+  useCollectionActivity(!!editor || confirming || importOpen || saving, props.onActivity);
   const savingRef = useRef(false);
   const [error, setError] = useState("");
   const entries = useMemo(() => dictionary

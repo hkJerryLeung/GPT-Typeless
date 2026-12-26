@@ -1,4 +1,14 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
+
+// A shortcut finishing a recording would navigate home and discard the draft.
+// Automatic installation must wait for the same editing and I/O window.
+export function useCollectionActivity(active: boolean, onChange: (value: boolean) => void) {
+  useLayoutEffect(() => {
+    if (!active) return;
+    onChange(true);
+    return () => onChange(false);
+  }, [active, onChange]);
+}
 
 // The full result set stays searchable. Only the current slice mounts controls.
 export function useCollectionPage<T>(items: readonly T[], size: number) {

@@ -20,13 +20,16 @@ function fixture(options = {}, entry = "App") {
   const calls = [], listeners = [], emitted = [], opened = [], modules = new Map(), fibers = new Map(), events = new Map(), timers = new Map(), timerDelays = new Map();
   const config = { ...syntheticConfig, ...clone(options.config ?? {}) };
   const history = clone(options.history ?? []);
+  let historyVersion = "v0", historyChanges = 0;
   let tree, current, dirty = false, recording = false, time = 100000, root, lastHook, uuid = 0, timerId = 0, disposed = false, hookError = "", hookResult;
   const initialHook = {};
   const react = {
     useState(initial) {
       const index = current.cursor++, fiber = current;
       if (!(index in fiber.slots)) fiber.slots[index] = { value: typeof initial === "function" ? initial() : initial };
-      return [fiber.slots[index].value, value => { fiber.slots[index].value = typeof value === "function" ? value(fiber.slots[index].value) : value; dirty = true; }];
+      const slot = fiber.slots[index];
+      slot.set ??= value => { slot.value = typeof value === "function" ? value(slot.value) : value; dirty = true; };
+      return [slot.value, slot.set];
     },
     useRef(initial) { const index = current.cursor++; if (!(index in current.slots)) current.slots[index] = { current: initial }; return current.slots[index]; },
     useMemo(compute, deps) {
@@ -69,7 +72,12 @@ function fixture(options = {}, entry = "App") {
     if (command === "request_accessibility" || command === "open_accessibility_settings") { if (options.permissionOpenFailure) throw new Error("mock settings failure"); return; }
     if (command === "reveal_running_app") { if (options.revealFailure) throw new Error("mock reveal failure"); return; }
     if (command === "set_setup_drag_region") { if (options.dragRegionFailure && args.rect) throw new Error("mock drag unavailable"); return; }
-    if (command === "get_transcription_history") return clone(history);
+    if (command === "get_transcription_history") {
+      const snapshot = clone(options.historySnapshot ?? { version: historyVersion, entries: history });
+      if (options.historyGate) await options.historyGate.promise;
+      if (options.historyFailure) throw new Error("history unavailable");
+      return snapshot;
+    }
     if (command === "start_recording") {
       if (options.startGate) await options.startGate.promise;
       if (options.startFailure) { recording = options.startStatusActive ?? false; throw new Error("mock start failure"); }
@@ -134,9 +142,17 @@ function fixture(options = {}, entry = "App") {
         : { text: ["gemini-4-hydrogen"], speech: ["gemini-3.5-transcribe", "gemini-4-hydrogen"] };
     }
     if (command === "clear_provider_key") { config.providers = config.providers.map(p => p.id === args.id ? { ...p, has_key: false } : p); return; }
-    if (command === "delete_history_item") { const index = history.findIndex(item => item.id === args.id); if (index >= 0) history.splice(index, 1); return; }
-    if (command === "clear_all_history") { history.length = 0; return; }
-    if (command === "update_history_item") { const item = history.find(item => item.id === args.id); if (item) item.text = args.text; return; }
+    if (["delete_history_item", "clear_all_history", "update_history_item"].includes(command)) {
+      if (options.historyConflict) return { status: "changed", current: clone(options.historyConflict) };
+      assert.equal(args.expectedVersion, historyVersion);
+      if (command === "delete_history_item") {
+        const index = history.findIndex(item => item.id === args.id);
+        if (index >= 0) history.splice(index, 1);
+      } else if (command === "clear_all_history") history.length = 0;
+      else { const item = history.find(item => item.id === args.id); if (item) item.text = args.text; }
+      historyVersion = "v" + ++historyChanges;
+      return { status: "saved", version: historyVersion };
+    }
     throw new Error("Unexpected mocked command: " + command);
   };
   const jsx = (type, props, key) => ({ type, props: props ?? {}, key });
@@ -1138,6 +1154,61 @@ const tests = [
   }],
   ["permission request never assumes trust and focus rechecks native status", async () => {
     const options = {}, s = fixture(options); await s.drain(); await settings(s); assert.equal(s.count("request_accessibility"), 0); click(s.button("開啟權限設定")); await s.drain(); assert.equal(s.count("request_accessibility"), 1); assert.match(s.text(), /Device Control and Data Access/); assert.doesNotMatch(s.text(), /已取得權限/); options.trusted = true; s.dispatch("focus"); await s.drain(); assert.match(s.text(), /已取得權限/);
+  }],
+  ["a matching receipt prepends a saved result and never retransmits a full history", async () => {
+    const history = Array.from({ length: 1000 }, (_, i) => ({ id: "h" + i, text: "歷史 " + i, timestamp: 10000 - i, duration: 1, mode: "dictate" }));
+    const s = fixture({ history, result: { history: { id: "new", duration: 2, timestamp: 20000, previous_version: "v0", version: "v1" } } });
+    await s.drain(); await cycle(s); assert.equal(s.count("get_transcription_history"), 1);
+    await navigate(s, "歷史記錄"); assert.match(s.nodeText(s.classNode("history-item")), /測試轉錄/);
+    change(s.byLabel("搜尋歷史記錄"), "歷史 999"); await s.drain(); assert.match(s.text(), /沒有符合/);
+    change(s.byLabel("搜尋歷史記錄"), "歷史 998"); await s.drain(); assert.match(s.nodeText(s.classNode("history-item")), /歷史 998/);
+  }],
+  ["disabled or failed history saves keep text available but create no phantom row", async () => {
+    const s = fixture({ config: { history_enabled: false }, result: { history: null } });
+    await s.drain(); await cycle(s); assert.match(s.text(), /測試轉錄/);
+    assert.equal(s.count("get_transcription_history"), 1);
+    await navigate(s, "歷史記錄"); assert.equal(s.nodes().filter(n => n.type === "article").length, 0);
+  }],
+  ["a changed history revision reloads and wins over a late startup read", async () => {
+    const gate = deferred();
+    const options = { historyGate: gate, result: { history: { id: "new", timestamp: 4000, duration: 1, previous_version: "other", version: "latest" } } };
+    const s = fixture(options); await s.drain(); options.historyGate = undefined;
+    options.historySnapshot = { version: "latest", entries: [{ id: "new", text: "另一個視窗", timestamp: 4000, duration: 1, mode: "dictate" }] };
+    await cycle(s); assert.equal(s.count("get_transcription_history"), 2);
+    gate.resolve(); await s.drain(); await navigate(s, "歷史記錄"); assert.match(s.text(), /另一個視窗/);
+  }],
+  ["a stale clear refreshes the count and cannot remove new entries on the old confirmation", async () => {
+    const first = { id: "first", text: "原有資料", duration: 3, timestamp: 5000, mode: "dictate" };
+    const options = { history: [first], historyConflict: { version: "other", entries: [first, { ...first, id: "second", text: "新資料" }] } };
+    const s = fixture(options); await s.drain(); await navigate(s, "歷史記錄");
+    click(s.button("清空記錄")); await s.drain(); click(s.button("清空記錄")); await s.drain();
+    assert.equal(s.calls.find(c => c.command === "clear_all_history").args.expectedVersion, "v0");
+    assert.match(s.text(), /歷史記錄已有更新/); assert.match(s.text(), /2 筆文字記錄/);
+    click(s.button("保留")); await s.drain();
+    assert.match(s.text(), /新資料/); assert.equal(s.count("clear_all_history"), 1);
+  }],
+  ["a changed record preserves the draft and requires a fresh edit before overwrite", async () => {
+    const old = { id: "h", text: "原本", duration: 3, timestamp: 5000, mode: "dictate" };
+    const s = fixture({ history: [old], historyConflict: { version: "v1", entries: [{ ...old, text: "別處已修改" }] } });
+    await s.drain(); await navigate(s, "歷史記錄"); click(s.byLabel("編輯記錄")); await s.drain();
+    change(s.find(n => n.type === "textarea"), "我的草稿"); await s.drain();
+    const submit = () => s.find(n => n.type === "form").props.onSubmit({ preventDefault() {} });
+    submit(); await s.drain();
+    assert.equal(s.find(n => n.type === "textarea").props.value, "我的草稿");
+    assert.equal(s.button("儲存").props.disabled, true);
+    assert.match(s.text(), /別處已修改/); submit(); await s.drain();
+    assert.equal(s.count("update_history_item"), 1);
+  }],
+  ["local editor, CSV and history dialogs block dictation hotkeys until dismissed", async () => {
+    for (const [name, action] of [["詞庫", "新增詞彙"], ["詞庫", "匯入 CSV"], ["常用短語", "新增短語"], ["歷史記錄", "編輯記錄"], ["歷史記錄", "清空記錄"]]) {
+      const s = fixture({ history: [{ id: "x", text: "草稿", duration: 3, timestamp: 5000, mode: "dictate" }], config: { fn_shortcut_enabled: true }, fnAvailable: true });
+      await s.drain(); await navigate(s, name);
+      click(action === "編輯記錄" ? s.byLabel(action) : s.button(action)); await s.drain();
+      hotkey(s, true); hotkey(s, false); s.emit("fn-shortcut", "ask"); await s.drain();
+      assert.equal(s.count("start_recording"), 0, action);
+      click(s.byLabel("關閉視窗")); await s.drain();
+      hotkey(s, true); await s.drain(); assert.equal(s.count("start_recording"), 1, action);
+    }
   }],
   ["history uses native IDs for delete and edit; search/filter use real entries", async () => {
     const s = fixture({ history: [{ id: "native-a", text: "香蕉", duration: 2, timestamp: 100000, mode: "dictate" }, { id: "native-b", text: "回答", duration: 3, timestamp: 110000, mode: "ask", app_name: "Safari" }] }); await s.drain(); await navigate(s, "歷史記錄"); change(s.byLabel("搜尋歷史記錄"), "Safari"); await s.drain(); assert.equal(s.nodes().filter(n => n.type === "article").length, 1); click(s.byLabel("編輯記錄")); await s.drain(); const textarea = s.nodes().find(n => n.type === "textarea"); change(textarea, "新回答"); await s.drain(); const form = s.nodes().find(n => n.type === "form"); form.props.onSubmit({ preventDefault() {} }); await s.drain(); assert.equal(s.calls.find(c => c.command === "update_history_item").args.id, "native-b"); click(s.byLabel("刪除記錄")); await s.drain(); assert.equal(s.calls.find(c => c.command === "delete_history_item").args.id, "native-b");

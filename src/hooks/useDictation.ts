@@ -9,7 +9,7 @@ interface Options {
   // Persists one change and synchronizes the main window's config/ref on success.
   onTranslationLanguageChange: (language: string) => Promise<void>;
   onResult: (result: DictationResult) => void;
-  onHistoryRefresh: () => Promise<void>;
+  onHistoryRefresh: (result: DictationResult) => Promise<void>;
   onError: (message: string) => void;
   onMissingTranscriptionCredential: () => void;
 }
@@ -163,7 +163,7 @@ export function useDictation(options: Options) {
         latest.current.onResult(result);
         // Successful native insertion preserves the user's clipboard. Copy is always explicit.
         setStatus("done"); setMessage(result.inserted ? "已插入原來的輸入位置" : result.mode === "ask" ? "回答已準備好" : result.paste_posted ? "已送出文字，請確認原本輸入位置" : "文字已準備好，可複製貼上");
-        try { await latest.current.onHistoryRefresh(); } catch { latest.current.onError("文字已完成，暫時無法重新載入歷史記錄。"); }
+        try { await latest.current.onHistoryRefresh(result); } catch { latest.current.onError("文字已完成，暫時無法重新載入歷史記錄。"); }
       } catch (error) { setStatus("error"); setMessage("處理失敗，錄音已保存在本機"); latest.current.onError("轉錄失敗：" + String(error)); }
       finally { stopPromiseRef.current = null; stopStageRef.current = null; }
     };

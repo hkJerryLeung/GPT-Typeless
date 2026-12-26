@@ -79,6 +79,7 @@ src/hooks/useFocusTrap.ts
 src/hooks/useMediaQuery.ts
 src/hooks/useReducedMotion.ts
 src/hooks/useToast.ts
+src/hooks/useTranscriptionHistory.ts
 src/hooks/useUpdater.ts
 src/styles/accessibility.css
 src/styles/animations.css

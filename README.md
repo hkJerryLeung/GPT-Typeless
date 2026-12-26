@@ -32,6 +32,8 @@ Recording, completed-audio transcription, text polish, and insertion still happe
 
 Search covers all pages, including aliases, snippet contents, raw transcripts and app names. Select all includes every matching vocabulary or snippet entry across pages. Changing the search clears the selection. Review the selected count before confirming a bulk deletion.
 
+While editing a history entry, managing vocabulary or importing a CSV, dismiss the dialog before starting a new recording with a global shortcut. If another window has changed the history, the app refreshes it before allowing a destructive edit. Copy any conflicting draft before closing the editor. The existing history format remains a local JSON list, with up to 1,000 records.
+
 Local aliases are case-sensitive. The longest valid phrase at the current position wins. An exact canonical spelling wins a tie, then the first saved alias. Replacements are applied once to the original transcript. Whole-utterance snippets keep their contents unchanged.
 
 AI text requests can include saved dictionary terms as spelling hints. Small dictionaries are included in full. Above an 8 KiB hint budget (UTF-8 term bytes plus three bytes per entry before escaping), only terms or aliases matching the current input are considered, in dictionary order. Edit and Ask can also match the selected text. This limit leaves the source text and local vocabulary intact. Keep confidential names out of the dictionary if they should never be sent to a provider.
