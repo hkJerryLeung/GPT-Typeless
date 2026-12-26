@@ -12,6 +12,7 @@
 //! - https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
 //! - https://platform.claude.com/docs/en/api/messages/create
 //! - https://platform.claude.com/docs/en/api/versioning
+//!
 //! Polish thinking controls also checked against:
 //! - https://ai.google.dev/gemini-api/docs/generate-content/thinking
 //! - https://ai.google.dev/gemini-api/docs/generate-content/whats-new-gemini-3.8

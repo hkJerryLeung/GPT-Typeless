@@ -112,7 +112,7 @@ export function VocabularyPage(props: Props) {
   };
   return <>
     <header className="page-heading"><h1>{dictionary ? "詞庫" : "常用短語"}</h1><div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>{dictionary && <button type="button" className="button" disabled={locked} onClick={() => { setError(""); setImportError(""); setImportResult(""); setImportHasHeader(false); setImportOpen(true); }}><FileUp size={16} />匯入 CSV</button>}<button className="button primary" disabled={locked} onClick={() => { setError(""); setEditor({ id: crypto.randomUUID(), term: "", details: "" }); }}><Plus size={16} />{dictionary ? "新增詞彙" : "新增短語"}</button></div></header>
-    <p className="page-intro">{dictionary ? "為人名、品牌與專有名詞設定正確寫法。別名會在辨識後替換為此詞彙。" : "說出完整觸發短語，便會展開為你儲存的文字。只比對完整一句。"}</p>
+    <p className="page-intro">{dictionary ? "辨識後自動更正別名。AI 處理可能會傳送詞庫中的詞彙作拼寫參考。" : "說出完整觸發短語，便會展開為你儲存的文字。只比對完整一句。"}</p>
     <div className="collection-toolbar"><div className="collection-count">全部 <span>{entries.length}</span></div><label className="search-field"><Search size={16} /><input aria-label={dictionary ? "搜尋詞庫" : "搜尋短語"} placeholder={dictionary ? "搜尋詞彙或別名" : "搜尋短語"} value={search} onChange={e => updateSearch(e.target.value)} /></label></div>
     {matches.length > 0 && <div className="selection-toolbar">
       <label><input type="checkbox" disabled={locked} aria-label={query ? "選取全部搜尋結果" : "選取全部項目"}

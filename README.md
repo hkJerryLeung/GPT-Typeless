@@ -28,6 +28,14 @@ Model dropdowns show standard USD rates where available. **Usage & costs** estim
 
 Recording, completed-audio transcription, text polish, and insertion still happen in sequence. Faster polish does not remove the transcription wait.
 
+## Local vocabulary and history
+
+Search covers all pages, including aliases, snippet contents, raw transcripts and app names. Select all includes every matching vocabulary or snippet entry across pages. Changing the search clears the selection. Review the selected count before confirming a bulk deletion.
+
+Local aliases are case-sensitive. The longest valid phrase at the current position wins. An exact canonical spelling wins a tie, then the first saved alias. Replacements are applied once to the original transcript. Whole-utterance snippets keep their contents unchanged.
+
+AI text requests can include saved dictionary terms as spelling hints. Small dictionaries are included in full. Above an 8 KiB hint budget (UTF-8 term bytes plus three bytes per entry before escaping), only terms or aliases matching the current input are considered, in dictionary order. Edit and Ask can also match the selected text. This limit leaves the source text and local vocabulary intact. Keep confidential names out of the dictionary if they should never be sent to a provider.
+
 ## Credentials and permissions
 
 1. In first-time setup or **Settings → AI services**, enter a key from your OpenAI API project or Google AI Studio. Each provider meters API usage separately. The app accepts recordings up to 25 MB for OpenAI and up to 14.9 MB for Gemini.
