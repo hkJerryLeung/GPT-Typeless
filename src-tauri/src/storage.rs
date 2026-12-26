@@ -4,6 +4,7 @@ use crate::text_ai::{
     OPENAI_DIRECT_PROVIDER_ID,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -160,6 +161,17 @@ pub struct TranscriptionHistory {
     pub app_name: String,
 }
 
+fn available_history_id(base: String, used: &HashSet<String>) -> String {
+    if !used.contains(&base) {
+        return base;
+    }
+    let mut suffix = 1;
+    while used.contains(&format!("{base}-{suffix}")) {
+        suffix += 1;
+    }
+    format!("{base}-{suffix}")
+}
+
 #[derive(Clone)]
 pub struct Storage {
     directory: PathBuf,
@@ -222,14 +234,21 @@ impl Storage {
         }
     }
 
-    fn flush_usage(&self, pending: &mut UsageLedger) -> Result<UsageLedger, String> {
+    // Hold the sidecar lock across the whole read/modify/rename transaction.
+    // Locking the JSON file itself would lose exclusion after replacement.
+    fn lock_file(&self, name: &str) -> Result<fs::File, String> {
         let lock_file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
-            .open(self.directory.join("api-usage.lock"))
+            .open(self.directory.join(name))
             .map_err(|error| error.to_string())?;
         lock_file.lock().map_err(|error| error.to_string())?;
+        Ok(lock_file)
+    }
+
+    fn flush_usage(&self, pending: &mut UsageLedger) -> Result<UsageLedger, String> {
+        let _lock = self.lock_file("api-usage.lock")?;
         let mut ledger = self.read_usage()?;
         ledger.merge(pending);
         let bytes = serde_json::to_vec(&ledger).map_err(|error| error.to_string())?;
@@ -378,14 +397,27 @@ impl Storage {
 
     pub fn history(&self) -> Result<Vec<TranscriptionHistory>, String> {
         let path = self.directory.join("history.json");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.to_string()),
+        };
         let mut history: Vec<TranscriptionHistory> =
-            serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-                .map_err(|e| format!("無法讀取歷史記錄: {e}"))?;
+            serde_json::from_slice(&bytes).map_err(|e| format!("無法讀取歷史記錄: {e}"))?;
         history.sort_by_key(|item| std::cmp::Reverse(item.timestamp));
         history.truncate(1000);
+        // Older versions used milliseconds as IDs. Reserve existing IDs before
+        // repairing collisions in memory so a deletion can target just one row.
+        let mut ids: HashSet<_> = history.iter().map(|row| row.id.clone()).collect();
+        if ids.len() < history.len() || ids.contains("") {
+            let mut seen = HashSet::new();
+            for row in &mut history {
+                if row.id.is_empty() || !seen.insert(row.id.clone()) {
+                    row.id = available_history_id(row.timestamp.to_string(), &ids);
+                    ids.insert(row.id.clone());
+                }
+            }
+        }
         Ok(history)
     }
 
@@ -401,13 +433,14 @@ impl Storage {
         app_name: String,
         duration: u64,
     ) -> Result<(), String> {
-        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        let _guard = self.lock_file("history.lock")?;
         let mut history = self.history()?;
         let timestamp = chrono::Utc::now().timestamp_millis();
+        let ids = history.iter().map(|row| row.id.clone()).collect();
         history.insert(
             0,
             TranscriptionHistory {
-                id: timestamp.to_string(),
+                id: available_history_id(timestamp.to_string(), &ids),
                 text,
                 duration,
                 timestamp,
@@ -449,7 +482,7 @@ impl Storage {
     }
 
     pub fn update_history(&self, id: &str, text: String) -> Result<(), String> {
-        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        let _guard = self.lock_file("history.lock")?;
         let mut history = self.history()?;
         let item = history
             .iter_mut()
@@ -460,19 +493,19 @@ impl Storage {
     }
 
     pub fn delete_history(&self, id: &str) -> Result<(), String> {
-        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        let _guard = self.lock_file("history.lock")?;
         let mut history = self.history()?;
         history.retain(|item| item.id != id);
         self.write_history(&history)
     }
 
     pub fn clear_history(&self) -> Result<(), String> {
-        let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        let _guard = self.lock_file("history.lock")?;
         self.write_history(&[])
     }
 
     fn write_history(&self, history: &[TranscriptionHistory]) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(history).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(history).map_err(|e| e.to_string())?;
         atomic_write(&self.directory.join("history.json"), &bytes)
     }
 }
@@ -836,6 +869,89 @@ mod tests {
         let text = String::from_utf8(settings_bytes(&config).unwrap()).unwrap();
         assert!(!text.contains("test-secret"));
         assert!(!text.contains("chatgpt_token"));
+    }
+
+    #[test]
+    fn independent_history_writers_keep_every_successful_record() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpttypeless-history-parallel-{}",
+            std::process::id()
+        ));
+        let storage = Storage::new(dir.clone()).unwrap();
+        let ready = Arc::new(std::sync::Barrier::new(8));
+        let writers = (0..8)
+            .map(|i| {
+                let source = Storage::new(dir.clone()).unwrap();
+                let ready = ready.clone();
+                std::thread::spawn(move || {
+                    ready.wait();
+                    (0..6)
+                        .map(|j| source.add_history(format!("writer {i}/{j}"), i))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let writes = writers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect::<Vec<_>>();
+        let loaded = storage.history();
+        fs::remove_dir_all(dir).unwrap();
+        let rows = loaded.unwrap();
+        let saved = writes.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(rows.len(), saved, "successful writes must not disappear");
+        assert_eq!(saved, 48);
+        assert_eq!(
+            rows.iter()
+                .map(|row| &row.id)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            48
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| &row.text)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            48
+        );
+    }
+
+    #[test]
+    fn duplicate_legacy_millisecond_ids_are_individually_editable_without_collisions() {
+        let dir = std::env::temp_dir().join(format!(
+            "gpttypeless-history-duplicates-{}",
+            std::process::id()
+        ));
+        let storage = Storage::new(dir.clone()).unwrap();
+        let path = dir.join("history.json");
+        let data = serde_json::json!([
+            {"id":"42","text":"first","timestamp":42,"duration":1},
+            {"id":"42","text":"second","timestamp":42,"duration":1},
+            {"id":"42-1","text":"third","timestamp":41,"duration":1}
+        ]);
+        let bytes = serde_json::to_vec(&data).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let rows = storage.history().unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "reads cannot rewrite history"
+        );
+        assert_eq!(rows[0].id, "42");
+        assert_eq!(rows[2].id, "42-1");
+        assert_ne!(rows[1].id, rows[0].id);
+        assert_ne!(rows[1].id, rows[2].id);
+        storage
+            .update_history(&rows[1].id, "edited".into())
+            .unwrap();
+        storage.delete_history(&rows[0].id).unwrap();
+        let reloaded = Storage::new(dir.clone()).unwrap().history().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded[0].id, rows[1].id);
+        assert_eq!(reloaded[0].text, "edited");
+        assert_eq!(reloaded[1].text, "third");
     }
 
     #[test]
