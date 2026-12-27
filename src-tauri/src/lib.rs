@@ -316,9 +316,9 @@ fn copy_to_clipboard(text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn get_config_command(state: State<'_, AppState>) -> Result<AppConfig, String> {
+async fn get_config_command(state: State<'_, AppState>) -> Result<storage::ConfigSnapshot, String> {
     let storage = state.storage.clone();
-    tauri::async_runtime::spawn_blocking(move || storage.load_config())
+    tauri::async_runtime::spawn_blocking(move || storage.load_config().map(Into::into))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -386,6 +386,24 @@ async fn set_config(
     .await
     .map_err(|e| e.to_string())?;
     saved
+}
+
+#[tauri::command]
+async fn edit_vocabulary(
+    expected_version: String,
+    edit: storage::VocabularyEdit,
+    state: State<'_, AppState>,
+) -> Result<storage::VocabularyMutation, String> {
+    let save_guard = state.update_gate.begin_settings_save()?;
+    let guard = state.config_lock.clone().lock_owned().await;
+    let storage = state.storage.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        let _save_guard = save_guard;
+        storage.edit_vocabulary(&expected_version, edit)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1242,6 +1260,7 @@ pub fn run() {
             copy_to_clipboard,
             get_config_command,
             set_config,
+            edit_vocabulary,
             set_translation_language,
             cleanup_old_recordings,
             get_transcription_history,

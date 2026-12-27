@@ -22,7 +22,8 @@ const syntheticConfig = { chatgpt_token: "synthetic-token", oai_client_build_num
 
 function fixture(options = {}, entry = "App") {
   const calls = [], listeners = [], emitted = [], opened = [], modules = new Map(), fibers = new Map(), events = new Map(), timers = new Map(), timerDelays = new Map();
-  const config = { ...syntheticConfig, ...clone(options.config ?? {}) };
+  const config = { ...syntheticConfig, vocabulary_version: "v0", ...clone(options.config ?? {}) };
+  let vocabularyWrites = 0;
   const history = clone(options.history ?? []);
   let historyVersion = "v0", historyChanges = 0;
   let tree, current, dirty = false, recording = false, time = 100000, root, lastHook, uuid = 0, timerId = 0, disposed = false, hookError = "", hookResult;
@@ -118,6 +119,22 @@ function fixture(options = {}, entry = "App") {
       if (options.languageSaveGate) await options.languageSaveGate.promise;
       if (options.languageSaveFailure) throw new Error("mock language save failure");
       config.translation_language = args.language; return;
+    }
+    if (command === "edit_vocabulary") {
+      if (options.saveGate) await options.saveGate.promise;
+      if (options.saveFailure) throw new Error("mock save failure");
+      const { edit: { collection, change }, expectedVersion } = clone(args);
+      if (options.badVocabularyReceipt) return options.badVocabularyReceipt;
+      if (config.vocabulary_version !== expectedVersion) {
+        return clone({ status: "changed", version: config.vocabulary_version, dictionary: config.dictionary ?? [], snippets: config.snippets ?? [] });
+      }
+      const current = config[collection] ?? [];
+      if (change.op === "append") config[collection] = current.concat(change.entries);
+      else if (change.op === "replace") config[collection] = current.map(item => item.id === change.entry.id ? change.entry : item);
+      else if (change.op === "remove") config[collection] = current.filter(item => !change.ids.includes(item.id));
+      else throw new Error("unknown vocabulary operation");
+      config.vocabulary_version = "v" + (++vocabularyWrites);
+      return { status: "saved", previous_version: expectedVersion, version: config.vocabulary_version, count: config[collection].length };
     }
     if (command === "set_config") {
       if (options.saveGate) await options.saveGate.promise;
@@ -1381,10 +1398,10 @@ const tests = [
     assert.ok(s.byLabel("編輯 詞彙 120")); assert.doesNotMatch(s.text(), /刪除已選/);
     change(s.byLabel("搜尋詞庫"), "山脈"); await s.drain();
     s.byLabel("選取全部搜尋結果").props.onChange({ target: { checked: true } }); await s.drain();
-    click(s.button("刪除已選 120 項")); await s.drain(); assert.equal(s.count("set_config"), 0);
-    click(s.button("取消")); await s.drain(); assert.equal(s.count("set_config"), 0);
+    click(s.button("刪除已選 120 項")); await s.drain(); assert.equal(s.count("edit_vocabulary"), 0);
+    click(s.button("取消")); await s.drain(); assert.equal(s.count("edit_vocabulary"), 0);
     click(s.button("刪除已選 120 項")); await s.drain(); click(s.button("確認刪除")); await s.drain();
-    assert.equal(s.count("set_config"), 1); assert.deepEqual(s.config.dictionary, [dictionary[120]]);
+    assert.equal(s.count("edit_vocabulary"), 1); assert.deepEqual(s.config.dictionary, [dictionary[120]]);
   }],
   ["snippet pagination clamps the last page after a delete and searches the full collection", async () => {
     const snippets = Array.from({ length: 61 }, (_, i) => ({ id: "s" + i, trigger: "短語 " + i, content: "訊息 " + i }));
@@ -1413,7 +1430,7 @@ const tests = [
     s.find(n => n.type === "input" && n.props.type === "file").props.onChange({ currentTarget: { files: [file] } });
     await s.drain(); s.cleanup();
     data.resolve(new TextEncoder().encode("詞條\n").buffer); await s.drain();
-    assert.equal(s.count("set_config"), 0);
+    assert.equal(s.count("edit_vocabulary"), 0);
   }],
   ["an active CSV import survives Strict Mode and skips a duplicate normalized spelling", async () => {
     const s = fixture({ config: { dictionary: [{ id: "d", term: "Café", aliases: ["別名"] }] } });
@@ -1422,12 +1439,85 @@ const tests = [
     const bytes = new TextEncoder().encode("CAFE\u0301\n新詞條\n").buffer;
     const file = { size: bytes.byteLength, arrayBuffer: async () => bytes };
     s.find(n => n.type === "input" && n.props.type === "file").props.onChange({ currentTarget: { files: [file] } });
-    await s.drain(); assert.equal(s.count("set_config"), 1);
+    await s.drain(); assert.equal(s.count("edit_vocabulary"), 1);
     assert.equal(s.config.dictionary.length, 2); assert.equal(s.config.dictionary[0].aliases[0], "別名");
     assert.equal(s.config.dictionary[1].term, "新詞條");
   }],
-  ["dictionary edits and snippets persist real config without touching token or provider key", async () => {
-    const s = fixture({ config: { providers: [provider], dictionary: [{ id: "word-id", term: "品牌", aliases: ["別名"] }], snippets: [{ id: "snippet-id", trigger: "聯絡", content: "電話文字" }] } }); await s.drain(); await navigate(s, "詞庫"); click(s.byLabel("編輯 品牌")); await s.drain(); const input = s.nodes().find(n => n.type === "input" && n.props.required); change(input, "正確品牌"); await s.drain(); s.nodes().find(n => n.type === "form").props.onSubmit({ preventDefault() {} }); await s.drain(); let saved = s.calls.filter(c => c.command === "set_config").at(-1).args.config; assert.equal(saved.dictionary[0].id, "word-id"); assert.equal(saved.dictionary[0].term, "正確品牌"); assert.equal(saved.chatgpt_token, "synthetic-token"); assert.equal(saved.providers[0].api_key, ""); await navigate(s, "常用短語"); click(s.byLabel("編輯 聯絡")); await s.drain(); change(s.nodes().find(n => n.type === "textarea"), "新的聯絡文字"); await s.drain(); s.nodes().find(n => n.type === "form").props.onSubmit({ preventDefault() {} }); await s.drain(); saved = s.calls.filter(c => c.command === "set_config").at(-1).args.config; assert.equal(saved.snippets[0].id, "snippet-id"); assert.equal(saved.snippets[0].content, "新的聯絡文字");
+  ["vocabulary edits only send the intended row, retain alias punctuation and update the revision", async () => {
+    const dictionary = [{ id: "word-id", term: "品牌", aliases: ["Acme, Inc.", "字、詞"] }];
+    const snippets = [{ id: "snippet-id", trigger: "聯絡", content: "電話文字" }];
+    const s = fixture({ config: { providers: [provider], dictionary, snippets } });
+    await s.drain(); await navigate(s, "詞庫"); click(s.byLabel("編輯 品牌")); await s.drain();
+    change(s.find(n => n.type === "input" && n.props.required), "正確品牌"); await s.drain();
+    const submit = () => s.find(n => n.type === "form").props.onSubmit({ preventDefault() {} });
+    submit(); await s.drain();
+    const first = s.calls.find(c => c.command === "edit_vocabulary");
+    assert.deepEqual(clone(first.args), { expectedVersion: "v0", edit: { collection: "dictionary", change: {
+      op: "replace", entry: { ...dictionary[0], term: "正確品牌" }
+    } } });
+    await navigate(s, "常用短語"); click(s.byLabel("編輯 聯絡")); await s.drain();
+    change(s.find(n => n.type === "textarea"), "新的聯絡文字"); await s.drain(); submit(); await s.drain();
+    assert.equal(s.count("set_config"), 0);
+    const second = s.calls.filter(c => c.command === "edit_vocabulary").at(-1);
+    assert.deepEqual(clone(second.args), { expectedVersion: "v1", edit: { collection: "snippets", change: {
+      op: "replace", entry: { ...snippets[0], content: "新的聯絡文字" }
+    } } });
+    assert.equal(s.config.chatgpt_token, "synthetic-token");
+    assert.equal(s.config.snippets[0].content, "新的聯絡文字");
+    assert.equal(s.config.dictionary[0].term, "正確品牌");
+  }],
+  ["vocabulary conflicts refresh both lists, protect the draft and block repeated submission", async () => {
+    const s = fixture({ config: { dictionary: [{ id: "w", term: "原名", aliases: [] }] } });
+    await s.drain(); await navigate(s, "詞庫"); click(s.byLabel("編輯 原名")); await s.drain();
+    const input = () => s.find(n => n.type === "input" && n.props.required);
+    change(input(), "保留草稿"); await s.drain();
+    s.config.dictionary = [{ id: "w", term: "新名", aliases: [] }];
+    s.config.snippets = [{id:"s", trigger:"最新短語", content:"另一視窗"}];
+    s.config.vocabulary_version = "external";
+    const submit = () => s.find(n => n.type === "form").props.onSubmit({ preventDefault() {} });
+    submit(); await s.drain();
+    assert.equal(input().props.value, "保留草稿"); assert.equal(s.button("儲存").props.disabled, true);
+    submit(); await s.drain(); assert.equal(s.count("edit_vocabulary"), 1);
+    assert.equal(s.count("set_config"), 0); assert.match(s.text(), /已有更新/);
+    click(s.button("取消")); await s.drain(); assert.ok(s.byLabel("編輯 新名"));
+    await navigate(s, "常用短語"); assert.ok(s.byLabel("編輯 最新短語"));
+  }],
+  ["vocabulary removal never reuses a stale selection after an external edit", async () => {
+    const s = fixture({ config: { dictionary: [{ id: "w", term: "甲", aliases: [] }] } });
+    await s.drain(); await navigate(s, "詞庫");
+    s.byLabel("選取 甲").props.onChange({target:{checked:true}}); await s.drain();
+    click(s.button("刪除已選 1 項")); await s.drain();
+    s.config.dictionary = [{id:"w",term:"乙",aliases:[]}]; s.config.vocabulary_version = "external";
+    click(s.button("確認刪除")); await s.drain();
+    assert.ok(s.byLabel("編輯 乙")); assert.doesNotMatch(s.text(), /刪除已選/);
+    assert.equal(s.config.dictionary.length, 1); assert.match(s.text(), /已有更新/);
+  }],
+  ["missing or mismatched vocabulary receipts keep the draft open and do not announce success", async () => {
+    for (const badVocabularyReceipt of [{}, {status:"saved", version:"v1",previous_version:"no",count:1},
+        {status:"saved",version:"v1",previous_version:"v0",count:9}, {status:"changed",version:"other",dictionary:null,snippets:[]},
+        {status:"saved",version:"",previous_version:"v0",count:1}]) {
+      const s = fixture({badVocabularyReceipt}); await s.drain(); await navigate(s, "詞庫");
+      click(s.button("新增詞彙")); await s.drain();
+      change(s.find(n => n.type === "input" && n.props.required), "草稿"); await s.drain();
+      s.find(n => n.type === "form").props.onSubmit({preventDefault(){}}); await s.drain();
+      assert.equal(s.find(n => n.type === "input" && n.props.required).props.value, "草稿");
+      assert.match(s.text(), /未能確認/); assert.doesNotMatch(s.text(), /已儲存/);
+      assert.equal(s.count("set_config"), 0);
+    }
+  }],
+  ["bulk CSV import sends new rows once and no existing or unrelated content", async () => {
+    const dictionary = Array.from({length: 10000}, (_,i) => ({id:"w"+i,term:"品牌"+i,aliases:["原別名"]}));
+    const s = fixture({config:{dictionary, snippets:[{id:"s",trigger:"問候",content:"不相關內容"}]}});
+    await s.drain(); await navigate(s, "詞庫"); click(s.button("匯入 CSV")); await s.drain();
+    const bytes = new TextEncoder().encode("品牌0\n品牌9999\n新品牌\n新品牌\n").buffer;
+    const select = () => s.find(n => n.type === "input" && n.props.type === "file").props.onChange({
+      currentTarget: { files: [{size: bytes.byteLength, arrayBuffer: async () => bytes}] }
+    });
+    select(); select(); await s.drain();
+    assert.equal(s.count("edit_vocabulary"), 1); assert.equal(s.count("set_config"), 0);
+    const payload = s.calls.find(c => c.command === "edit_vocabulary").args;
+    assert.equal(payload.edit.change.entries.length, 1); assert.equal(payload.edit.change.entries[0].term, "新品牌");
+    assert.ok(JSON.stringify(payload).length < 400); assert.equal(s.config.dictionary.length, 10001);
   }],
   ["overlay entry dynamically excludes App/config initialization and emits only actions", async () => {
     const s = fixture({}, "main-overlay"); await s.drain(); assert.ok(s.loaded.includes("src/components/VoiceOverlay.tsx")); assert.ok(!s.loaded.includes("src/App.tsx")); assert.equal(s.calls.length, 0); assert.deepEqual(s.listeners.map(l => l.name), ["dictation-status", "audio-level"]); s.emit("dictation-status", { status: "recording", mode: "dictate" }); await s.drain(); click(s.byLabel("完成錄音")); click(s.byLabel("取消錄音")); await s.drain(); assert.deepEqual(s.emitted.map(e => [e.name, e.payload]), [["overlay-action", "stop"], ["overlay-action", "cancel"]]); s.emit("dictation-status", { status: "processing" }); await s.drain(); assert.match(s.text(), /處理中/); assert.equal(s.calls.length, 0);

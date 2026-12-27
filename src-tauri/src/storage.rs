@@ -1,3 +1,6 @@
+mod vocabulary;
+pub use vocabulary::{ConfigSnapshot, VocabularyEdit, VocabularyMutation};
+
 use crate::api_usage::{Metered, UsageLedger, UsageReport};
 use crate::text_ai::{
     self, ProviderConfig, GEMINI_BASE_URL, GEMINI_DIRECT_PROVIDER_ID, OPENAI_BASE_URL,
@@ -124,7 +127,7 @@ impl AppConfig {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct DictionaryEntry {
     pub id: String,
     pub term: String,
@@ -132,7 +135,7 @@ pub struct DictionaryEntry {
     pub aliases: Vec<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct Snippet {
     pub id: String,
     pub trigger: String,
@@ -314,6 +317,12 @@ impl Storage {
 
     pub fn save_config(&self, config: &AppConfig) -> Result<(), String> {
         let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        let _file = self.lock_file("settings.lock")?;
+        // A stale settings dialog must not undo an edit by another window.
+        let current = self.load_settings()?;
+        if current.dictionary != config.dictionary || current.snippets != config.snippets {
+            return Err("詞庫或常用短語已有更新。請重新載入設定後再儲存。".into());
+        }
         let openai_key = config
             .openai_api_key
             .as_deref()
@@ -405,6 +414,14 @@ impl Storage {
         self.provider_key(&provider.id)
     }
 
+    fn settings_object(&self) -> Result<serde_json::Value, String> {
+        match fs::read(self.directory.join("settings.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "無法讀取設定".to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     // The live voice bar changes only this setting. Do not load or rewrite
     // Keychain credentials, and preserve any fields from future versions.
     pub fn save_translation_language(&self, language: &str) -> Result<(), String> {
@@ -413,13 +430,9 @@ impl Storage {
             return Err("翻譯語言無效".into());
         }
         let _guard = self.lock.lock().map_err(|e| e.to_string())?;
+        let _file = self.lock_file("settings.lock")?;
         let path = self.directory.join("settings.json");
-        let mut settings: serde_json::Value = if path.exists() {
-            serde_json::from_slice(&fs::read(&path).map_err(|e| e.to_string())?)
-                .map_err(|_| "無法讀取設定".to_string())?
-        } else {
-            serde_json::json!({})
-        };
+        let mut settings = self.settings_object()?;
         let object = settings.as_object_mut().ok_or("設定格式無效")?;
         object.insert("translation_language".into(), language.into());
         let bytes = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;

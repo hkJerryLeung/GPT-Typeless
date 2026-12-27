@@ -30,6 +30,7 @@ export interface DictionaryEntry { id: string; term: string; aliases: string[] }
 export interface Snippet { id: string; trigger: string; content: string }
 export interface AppRule { id: string; app_name: string; tone: string; instructions: string }
 export interface AppConfig {
+  vocabulary_version?: string;
   chatgpt_token: string; transcription_service: TranscriptionService; transcription_provider_id: string | null;
   openai_api_key: string | null; has_openai_key: boolean;
   oai_client_build_number: string; oai_client_version: string;

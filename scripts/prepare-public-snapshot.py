@@ -129,6 +129,7 @@ src-tauri/src/recovery.rs
 src-tauri/src/setup_drag.rs
 src-tauri/src/single_key_shortcut.rs
 src-tauri/src/storage.rs
+src-tauri/src/storage/vocabulary.rs
 src-tauri/src/text_ai.rs
 src-tauri/src/prompts/polish.txt
 src-tauri/src/updater.rs

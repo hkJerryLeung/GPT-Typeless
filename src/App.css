@@ -211,6 +211,7 @@ kbd { font-family:inherit; display:inline-flex; align-items:center; justify-cont
 .selection-toolbar { display:flex; justify-content:space-between; align-items:center; min-height:30px; margin-top:-11px; margin-bottom:12px; color:var(--secondary); font-size:11px; }
 .selection-toolbar label { display:flex; align-items:center; gap:9px; }
 .dictionary-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; }
+.vocabulary-latest { margin-block:12px; padding:12px; max-height:130px; overflow:auto; background:var(--hover); border-radius:9px; font-size:12px; line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
 .vocabulary-item { display:flex; align-items:center; gap:9px; border:1px solid var(--border); border-radius:9px; padding:11px 12px; min-height:57px; }
 .vocabulary-content { flex:1; text-align:left; padding:0; min-width:0; overflow-wrap:anywhere; }
 .vocabulary-content > span { display:block; font-size:12px; font-weight:500; }

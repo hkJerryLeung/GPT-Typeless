@@ -42,6 +42,10 @@ Search covers all pages, including aliases, snippet contents, raw transcripts an
 
 While editing a history entry, managing vocabulary or importing a CSV, dismiss the dialog before starting a new recording with a global shortcut. If another window has changed the history, the app refreshes it before allowing a destructive edit. Copy any conflicting draft before closing the editor. The existing history format remains a local JSON list, with up to 1,000 records.
 
+Vocabulary edits send just the changed entries or selected IDs to the local app. Saving a word, a snippet or a CSV import leaves shortcuts and Keychain credentials alone. The app checks both lists against their last loaded revision and saves the update atomically. If a newer revision exists, it loads both lists and keeps your draft visible for copying. Compare the latest text before reopening the editor. A separate settings window with old lists also needs to reload before it can save.
+
+CSV import accepts one UTF-8 column up to 5 MB. Quote fields that contain commas, double embedded quotation marks, and tick the header option only if your first nonempty row is a heading. Duplicate spellings are skipped. An invalid record cancels the entire import. Existing aliases stay intact, including punctuation when only the spelling changes.
+
 Local aliases are case-sensitive. The longest valid phrase at the current position wins. An exact canonical spelling wins a tie, then the first saved alias. Replacements are applied once to the original transcript. Whole-utterance snippets keep their contents unchanged.
 
 AI text requests can include saved dictionary terms as spelling hints. Small dictionaries are included in full. Above an 8 KiB hint budget (UTF-8 term bytes plus three bytes per entry before escaping), only terms or aliases matching the current input are considered, in dictionary order. Edit and Ask can also match the selected text. This limit leaves the source text and local vocabulary intact. Keep confidential names out of the dictionary if they should never be sent to a provider.

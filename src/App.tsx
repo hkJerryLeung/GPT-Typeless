@@ -11,7 +11,7 @@ import { SettingsDialog, type SettingsTab } from "./components/Settings";
 import { SetupWizard, type SetupStep } from "./components/SetupWizard";
 import { HistoryPage } from "./components/HistoryPage";
 import { UsagePage } from "./components/UsagePage";
-import { VocabularyPage } from "./components/VocabularyPage";
+import { applyChange, VocabularyPage, type VocabularyEdit, type VocabularyReply } from "./components/VocabularyPage";
 import "./App.css";
 
 type Page = "home" | "history" | "dictionary" | "snippets" | "usage";
@@ -125,6 +125,36 @@ export default function App() {
     } finally { saveRef.current = false; setSaving(false); }
   };
   const patchConfig = (patch: Partial<AppConfig>) => persistConfig({ ...configRef.current, ...patch });
+  const editVocabulary = async (edit: VocabularyEdit) => {
+    const before = configRef.current;
+    const expectedVersion = before.vocabulary_version;
+    if (!ready || !expectedVersion) throw new Error("詞庫尚未載入，請稍後再試。");
+    if (saveRef.current || dictation.busy || dictation.updateLocked()) throw new Error("請等候目前操作完成。");
+    saveRef.current = true; setSaving(true); setNotice("");
+    try {
+      const reply = await invoke<VocabularyReply>("edit_vocabulary", { expectedVersion, edit });
+      const unconfirmed = new Error("未能確認儲存結果，請先核對最新內容。");
+      if (!reply || typeof reply.version !== "string" || !reply.version.trim() ||
+          configRef.current.vocabulary_version !== expectedVersion) throw unconfirmed;
+      if (reply.status === "changed") {
+        if (reply.version === expectedVersion || !Array.isArray(reply.dictionary) || !Array.isArray(reply.snippets) ||
+            !reply.dictionary.every(row => row && typeof row.id === "string" && typeof row.term === "string" &&
+              Array.isArray(row.aliases) && row.aliases.every(alias => typeof alias === "string")) ||
+            !reply.snippets.every(row => row && typeof row.id === "string" && typeof row.trigger === "string" && typeof row.content === "string")) throw unconfirmed;
+        setCurrentConfig({ ...configRef.current, dictionary: reply.dictionary, snippets: reply.snippets, vocabulary_version: reply.version });
+        throw new Error("詞庫或常用短語已有更新，變更未儲存。請先核對最新內容。");
+      }
+      if (reply.status !== "saved" || reply.previous_version !== expectedVersion ||
+          (edit.change.op !== "replace" && reply.version === expectedVersion)) throw unconfirmed;
+      const next = edit.collection === "dictionary"
+        ? { dictionary: applyChange(before.dictionary, edit.change) }
+        : { snippets: applyChange(before.snippets, edit.change) };
+      const updated = { ...configRef.current, ...next, vocabulary_version: reply.version };
+      if (reply.count !== updated[edit.collection].length) throw unconfirmed;
+      setCurrentConfig(updated);
+      setError(""); setNotice(edit.collection === "dictionary" ? "詞庫已儲存" : "常用短語已儲存");
+    } finally { saveRef.current = false; setSaving(false); }
+  };
   const saveTranscriptionConnection = (service: TranscriptionService, credential?: string) => {
     const next = withTranscriptionService(configRef.current, service);
     if (!credential) return persistConfig(next);
@@ -249,7 +279,7 @@ export default function App() {
         </>}
         {page === "history" && <HistoryPage onActivity={setCollectionActive} history={history} enabled={config.history_enabled} busy={disabled} onEnabled={value => patchConfig({ history_enabled: value })} onCopy={copyText} onDelete={deleteHistory} onUpdate={updateHistory} onClear={clearHistory} />}
         {page === "usage" && <UsagePage visible={ready && settingsTab === null && !setupOpen} />}
-        {(page === "dictionary" || page === "snippets") && <VocabularyPage onActivity={setCollectionActive} key={page} kind={page} dictionary={config.dictionary} snippets={config.snippets} busy={disabled} onDictionary={dictionary => patchConfig({ dictionary })} onSnippets={snippets => patchConfig({ snippets })} />}
+        {(page === "dictionary" || page === "snippets") && <VocabularyPage onActivity={setCollectionActive} key={page} kind={page} dictionary={config.dictionary} snippets={config.snippets} busy={disabled} version={config.vocabulary_version} onEdit={editVocabulary} />}
       </main>
     </div>
     {notice && <div className="toast" role="status"><Check size={15} />{notice}</div>}
